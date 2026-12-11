@@ -52,19 +52,17 @@ func FindBestArtifactHubMatch(clusterRelease *release.Release, ahubPackages []Ar
 		}
 	}
 
-	var highestStarPackageName *packageKey
 	var highStars int
-	for p, stars := range packageStars {
+	for _, stars := range packageStars {
 		if stars > highStars {
 			highStars = stars
-			highestStarPackageName = &p
 		}
 	}
 
 	var highScore float32
 	var highScorePackage ArtifactHubHelmPackage
 	for k, score := range packageScores {
-		if useStars && highestStarPackageName != nil && k == *highestStarPackageName {
+		if useStars && packageStars[k] == highStars {
 			klog.V(10).Infof("adding a point to the highest star package: %s:%s", k.Repository, k.Name)
 			score++ // Add a point to the highest star package
 		}
@@ -118,6 +116,10 @@ var preferredRepositories = []string{"bitnami", "fairwinds-stable", "fairwinds-i
 
 func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) float32 {
 	var ret float32
+	if repoURL := release.Chart.Metadata.Annotations[argoRepoURLAnnotation]; repoURL != "" && pkg.Repository.URL != "" && normalizeRepoURL(pkg.Repository.URL) == repoURL {
+		klog.V(10).Infof("+5 score for %s repo URL match (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		ret += 5
+	}
 	if release.Chart.Metadata.Home != "" && release.Chart.Metadata.Home == pkg.HomeURL {
 		klog.V(10).Infof("+1 score for %s Home URL (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
 		ret++
@@ -174,7 +176,7 @@ func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) 
 
 func clusterVersionExistsInPackage(clusterVersion string, pkg ArtifactHubHelmPackage) bool {
 	for _, packageVersion := range pkg.AvailableVersions {
-		if packageVersion.Version == clusterVersion {
+		if versionsEqual(packageVersion.Version, clusterVersion) {
 			return true
 		}
 	}

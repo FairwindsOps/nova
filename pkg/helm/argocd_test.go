@@ -358,8 +358,8 @@ func TestGetAnnotatedReleases(t *testing.T) {
 	require.Len(t, got, 4)
 
 	byName := make(map[string]*release.Release, len(got))
-	for _, r := range got {
-		byName[r.Name] = r
+	for _, a := range got {
+		byName[a.rel.Name] = a.rel
 	}
 
 	assert.NotContains(t, byName, "coredns")
@@ -384,26 +384,43 @@ func TestGetAnnotatedReleases(t *testing.T) {
 	cacheOnly, ok := h.getAnnotatedReleases(context.Background(), "cache")
 	require.True(t, ok)
 	require.Len(t, cacheOnly, 1)
-	assert.Equal(t, "redis-argo", cacheOnly[0].Name)
+	assert.Equal(t, "redis-argo", cacheOnly[0].rel.Name)
 }
 
 func TestFilterOwnedAnnotatedReleasesDropsSubcharts(t *testing.T) {
 	owners := []releaseOwner{
-		{name: "kube-prometheus-stack", namespace: "monitoring"},
+		{name: "kube-prometheus-stack", namespace: "monitoring", isArgoApp: true},
 	}
-	annotated := []*release.Release{
+	annotated := []annotatedRelease{
 		{
-			Name:      "kube-prometheus-stack",
-			Namespace: "monitoring",
-			Chart: &chart.Chart{
-				Metadata: &chart.Metadata{Name: "grafana", Version: "7.3.0"},
+			argoApp: "kube-prometheus-stack",
+			rel: &release.Release{
+				Name:      "kube-prometheus-stack",
+				Namespace: "monitoring",
+				Chart: &chart.Chart{
+					Metadata: &chart.Metadata{Name: "grafana", Version: "7.3.0"},
+				},
+			},
+		},
+		// Custom meta.helm.sh/release-name and cross-namespace workload owned by the same ArgoCD app.
+		{
+			argoApp: "kube-prometheus-stack",
+			rel: &release.Release{
+				Name:      "custom-release-name",
+				Namespace: "kube-system",
+				Chart: &chart.Chart{
+					Metadata: &chart.Metadata{Name: "kube-state-metrics", Version: "5.0.0"},
+				},
 			},
 		},
 		{
-			Name:      "standalone",
-			Namespace: "monitoring",
-			Chart: &chart.Chart{
-				Metadata: &chart.Metadata{Name: "polaris", Version: "5.8.0"},
+			argoApp: "standalone",
+			rel: &release.Release{
+				Name:      "standalone",
+				Namespace: "monitoring",
+				Chart: &chart.Chart{
+					Metadata: &chart.Metadata{Name: "polaris", Version: "5.8.0"},
+				},
 			},
 		},
 	}
@@ -651,34 +668,162 @@ func TestGetHelmReleasesAllForbiddenReturnsError(t *testing.T) {
 	assert.True(t, apierrors.IsForbidden(err))
 }
 
-func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
-	rel := &release.Release{
-		Name:      "aws-ebs-csi-driver",
-		Namespace: "aws-ebs-csi-driver",
+func TestGetHelmReleasesForbiddenSecretsNonArgoClusterReturnsError(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", nil)
+	})
+
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{argoAppGVR: "ApplicationList"},
+	)
+	dynClient.PrependReactor("list", "applications", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewNotFound(argoAppGVR.GroupResource(), "")
+	})
+
+	h := &Helm{Kube: &kube.Connection{Client: cs, DynamicClient: dynClient}}
+	_, err := h.GetHelmReleases("", nil, nil)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsForbidden(err))
+}
+
+func TestArgoCDRepoURLAndVPrefixMatching(t *testing.T) {
+	argoRel := &release.Release{
+		Name:      "redis",
+		Namespace: "cache",
 		Chart: &chart.Chart{
-			Metadata: &chart.Metadata{Name: "aws-ebs-csi-driver", Version: "2.21.0"},
-		},
-	}
-	pkgs := []ArtifactHubHelmPackage{
-		{
-			Name:              "aws-ebs-csi-driver",
-			Version:           "2.17.4",
-			Stars:             0,
-			AvailableVersions: []AvailableVersion{{Version: "2.17.4"}},
-			Repository:        ArtifactHubRepository{Name: "fork-repo", VerifiedPublisher: true},
-		},
-		{
-			Name:              "aws-ebs-csi-driver",
-			Version:           "2.69.0",
-			Stars:             5,
-			AvailableVersions: []AvailableVersion{{Version: "2.21.0"}, {Version: "2.69.0"}},
-			Repository:        ArtifactHubRepository{Name: "aws-ebs-csi-driver", VerifiedPublisher: true},
+			Metadata: &chart.Metadata{
+				Name:        "redis",
+				Version:     "v17.11.3",
+				Annotations: map[string]string{argoRepoURLAnnotation: "https://dandydeveloper.github.io/charts"},
+			},
 		},
 	}
 
-	for range 20 {
-		out := FindBestArtifactHubMatch(rel, pkgs)
-		require.NotNil(t, out)
-		assert.Equal(t, "2.69.0", out.Latest.Version)
+	// ArtifactHub: repoURL match must beat bitnami (preferred + verified + official + stars).
+	bitnamiPkg := ArtifactHubHelmPackage{
+		Name:              "redis",
+		Version:           "19.0.0",
+		Stars:             50,
+		Official:          true,
+		AvailableVersions: []AvailableVersion{{Version: "19.0.0"}},
+		Repository:        ArtifactHubRepository{Name: "bitnami", URL: "https://charts.bitnami.com/bitnami", VerifiedPublisher: true, Official: true},
 	}
+	dandyPkg := ArtifactHubHelmPackage{
+		Name:              "redis",
+		Version:           "17.12.0",
+		AvailableVersions: []AvailableVersion{{Version: "17.11.3"}, {Version: "17.12.0"}},
+		Repository:        ArtifactHubRepository{Name: "dandydeveloper", URL: "https://dandydeveloper.github.io/charts/"},
+	}
+	ahOut := FindBestArtifactHubMatch(argoRel, []ArtifactHubHelmPackage{bitnamiPkg, dandyPkg})
+	require.NotNil(t, ahOut)
+	assert.Equal(t, "17.12.0", ahOut.Latest.Version)
+
+	// Custom repo: v-prefix mismatch and repoURL filtering.
+	wrongRepo := &Repo{
+		URL: "https://charts.bitnami.com/bitnami",
+		Charts: &ChartReleases{
+			Entries: map[string][]ChartRelease{
+				"redis": {{Name: "redis", Version: "17.11.3"}, {Name: "redis", Version: "19.0.0"}},
+			},
+		},
+	}
+	rightRepo := &Repo{
+		URL: "https://dandydeveloper.github.io/charts/",
+		Charts: &ChartReleases{
+			Entries: map[string][]ChartRelease{
+				"redis": {{Name: "redis", Version: "17.11.3"}, {Name: "redis", Version: "17.12.0"}},
+			},
+		},
+	}
+	h := &Helm{}
+	customOut := h.GetHelmReleasesVersion([]*Repo{wrongRepo, rightRepo}, []*release.Release{argoRel})
+	require.Len(t, customOut, 1)
+	assert.Equal(t, "17.12.0", customOut[0].Latest.Version)
+}
+
+func TestReleasesFromArgoAppSkipsTerminating(t *testing.T) {
+	app := unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Application",
+			"metadata": map[string]any{
+				"name":              "deleting-app",
+				"namespace":         "argocd",
+				"deletionTimestamp": "2026-12-11T00:00:00Z",
+			},
+			"spec": map[string]any{
+				"destination": map[string]any{"namespace": "default"},
+				"source":      map[string]any{"chart": "redis", "targetRevision": "17.11.3"},
+			},
+		},
+	}
+	rels, owners := releasesFromArgoApp(app, "")
+	assert.Empty(t, rels)
+	assert.Empty(t, owners)
+}
+
+func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
+	rel := &release.Release{
+		Name:      "my-chart",
+		Namespace: "default",
+		Chart: &chart.Chart{
+			Metadata: &chart.Metadata{Name: "my-chart", Version: "1.0.0"},
+		},
+	}
+
+	t.Run("higher stars breaks tie", func(t *testing.T) {
+		pkgs := []ArtifactHubHelmPackage{
+			{
+				Name:       "my-chart",
+				Version:    "1.1.0",
+				Stars:      2,
+				Repository: ArtifactHubRepository{Name: "repo-a", VerifiedPublisher: true},
+			},
+			{
+				Name:       "my-chart",
+				Version:    "1.2.0",
+				Stars:      5,
+				Repository: ArtifactHubRepository{Name: "repo-b", VerifiedPublisher: true},
+			},
+		}
+		for range 20 {
+			out := FindBestArtifactHubMatch(rel, pkgs)
+			require.NotNil(t, out)
+			assert.Equal(t, "1.2.0", out.Latest.Version)
+		}
+	})
+
+	t.Run("tied high stars breaks by available versions then repo name", func(t *testing.T) {
+		pkgs := []ArtifactHubHelmPackage{
+			{
+				Name:              "my-chart",
+				Version:           "1.1.0",
+				Stars:             15,
+				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}},
+				Repository:        ArtifactHubRepository{Name: "repo-a", VerifiedPublisher: true},
+			},
+			{
+				Name:              "my-chart",
+				Version:           "1.2.0",
+				Stars:             15,
+				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}, {Version: "1.2.0"}},
+				Repository:        ArtifactHubRepository{Name: "repo-z", VerifiedPublisher: true},
+			},
+			{
+				Name:              "my-chart",
+				Version:           "1.3.0",
+				Stars:             15,
+				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}, {Version: "1.3.0"}},
+				Repository:        ArtifactHubRepository{Name: "repo-b", VerifiedPublisher: true},
+			},
+		}
+		for range 20 {
+			out := FindBestArtifactHubMatch(rel, pkgs)
+			require.NotNil(t, out)
+			assert.Equal(t, "1.3.0", out.Latest.Version)
+		}
+	})
 }

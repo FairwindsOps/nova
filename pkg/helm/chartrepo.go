@@ -137,13 +137,16 @@ func (r *Repo) NewestVersion(releaseName string) *ChartRelease {
 
 // NewestChartVersion returns the newest chart release for the provided release name and version
 func (r *Repo) NewestChartVersion(currentChart *chart.Metadata) *ChartRelease {
+	if repoURL := currentChart.Annotations[argoRepoURLAnnotation]; repoURL != "" && r.URL != "" && normalizeRepoURL(r.URL) != repoURL {
+		return nil
+	}
 	for name, entries := range r.Charts.Entries {
 		if name == currentChart.Name {
 			var newest ChartRelease
 			repoHasCurrentVersion := false
 			for _, release := range entries {
 				if IsValidRelease(release.Version) {
-					if release.Version == currentChart.Version {
+					if versionsEqual(release.Version, currentChart.Version) {
 						repoHasCurrentVersion = checkChartsSimilarity(currentChart, &release)
 					}
 

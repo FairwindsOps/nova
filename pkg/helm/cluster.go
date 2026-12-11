@@ -78,7 +78,7 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 				return nil, err
 			}
 			secretsForbiddenErr = err
-			klog.V(2).Infof("skipping Helm secret discovery (forbidden): %v", err)
+			klog.Warningf("skipping Helm secret discovery (forbidden): %v", err)
 		} else {
 			releases = make([]*release.Release, 0, len(deployed))
 			for _, rel := range deployed {
@@ -93,8 +93,8 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	argoReleases, argoOwners, argoOK := h.getArgoCDReleases(ctx, namespace)
-	annotatedRaw, annotatedOK := h.getAnnotatedReleases(ctx, namespace)
-	if secretsForbiddenErr != nil && !argoOK && !annotatedOK {
+	annotatedRaw, _ := h.getAnnotatedReleases(ctx, namespace)
+	if secretsForbiddenErr != nil && !argoOK && len(annotatedRaw) == 0 {
 		return nil, secretsForbiddenErr
 	}
 	owners := make([]releaseOwner, 0, len(releases)+len(argoOwners))
