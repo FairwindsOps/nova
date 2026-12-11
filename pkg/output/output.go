@@ -36,7 +36,14 @@ const (
 	JSONFormat = "json"
 	// TableFormat table/csv output format
 	TableFormat = "table"
+	// ArgoCDManagedAnnotation marks synthetic releases discovered from ArgoCD.
+	ArgoCDManagedAnnotation = "nova.fairwinds.com/argocd-managed"
 )
+
+// IsArgoCDManaged reports whether a Helm release was discovered from ArgoCD.
+func IsArgoCDManaged(r *release.Release) bool {
+	return r != nil && r.Chart != nil && r.Chart.Metadata != nil && r.Chart.Metadata.Annotations[ArgoCDManagedAnnotation] == "true"
+}
 
 // Output is the object that Nova outputs
 type Output struct {
@@ -72,6 +79,7 @@ type ReleaseOutput struct {
 	Deprecated  bool   `json:"deprecated"`
 	HelmVersion string `json:"helmVersion"`
 	Overridden  bool   `json:"overridden"`
+	ArgoCD      bool   `json:"argoCD"`
 }
 
 // WorkloadOutput represents a workload
@@ -117,6 +125,7 @@ func NewOutputWithHelmReleases(helmReleases []*release.Release) Output {
 			KubeVersion: helmRelease.Chart.Metadata.KubeVersion,
 		}
 		release.HelmVersion = "3"
+		release.ArgoCD = IsArgoCDManaged(helmRelease)
 		output.HelmReleases = append(output.HelmReleases, release)
 	}
 	return output
@@ -144,11 +153,11 @@ func (output Output) ToFile(filename string) error {
 		}
 		defer func() { _ = file.Close() }()
 		w := csv.NewWriter(file)
-		header := []string{"Release Name", "Chart Name", "Namespace", "HelmVersion", "Installed", "Latest", "Old", "Deprecated"}
+		header := []string{"Release Name", "Chart Name", "Namespace", "HelmVersion", "Installed", "Latest", "Old", "Deprecated", "ArgoCD"}
 		var data [][]string
 		data = append(data, header)
 		for _, rl := range output.HelmReleases {
-			row := []string{rl.ReleaseName, rl.ChartName, rl.Namespace, rl.HelmVersion, rl.Installed.Version, rl.Latest.Version, strconv.FormatBool(rl.IsOld), strconv.FormatBool(rl.Deprecated)}
+			row := []string{rl.ReleaseName, rl.ChartName, rl.Namespace, rl.HelmVersion, rl.Installed.Version, rl.Latest.Version, strconv.FormatBool(rl.IsOld), strconv.FormatBool(rl.Deprecated), strconv.FormatBool(rl.ArgoCD)}
 			data = append(data, row)
 		}
 		if err := w.WriteAll(data); err != nil {
@@ -176,13 +185,13 @@ func (output Output) Print(format string, wide, showOld bool) {
 		if wide {
 			header += "Chart Name\tNamespace\tHelmVersion\t"
 		}
-		header += "Installed\tLatest\tOld\tDeprecated"
+		header += "Installed\tLatest\tOld\tDeprecated\tArgoCD"
 		_, _ = fmt.Fprintln(w, header)
 		separator := "============\t"
 		if wide {
 			separator += "==========\t=========\t===========\t"
 		}
-		separator += "=========\t======\t===\t=========="
+		separator += "=========\t======\t===\t==========\t======"
 		_, _ = fmt.Fprintln(w, separator)
 
 		for _, release := range output.HelmReleases {
@@ -199,6 +208,7 @@ func (output Output) Print(format string, wide, showOld bool) {
 			line += release.Latest.Version + "\t"
 			line += fmt.Sprintf("%t", release.IsOld) + "\t"
 			line += fmt.Sprintf("%t", release.Deprecated) + "\t"
+			line += fmt.Sprintf("%t", release.ArgoCD) + "\t"
 			_, _ = fmt.Fprintln(w, line)
 		}
 		_ = w.Flush()

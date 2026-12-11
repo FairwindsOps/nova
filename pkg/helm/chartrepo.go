@@ -233,6 +233,7 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 				},
 				HelmVersion: "v3",
 				Deprecated:  chart.Chart.Metadata.Deprecated,
+				ArgoCD:      output.IsArgoCDManaged(chart),
 			}
 			h.overrideDesiredVersion(&rls)
 			rls.IsOld = version.Compare(rls.Latest.Version, chart.Chart.Metadata.Version, ">")

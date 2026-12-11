@@ -15,10 +15,17 @@
 package output
 
 import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"io"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
+	release "helm.sh/helm/v4/pkg/release/v1"
 )
 
 func TestFileOutput_Send(t *testing.T) {
@@ -70,4 +77,65 @@ func TestFileOutput_Send(t *testing.T) {
 		_ = os.Remove(pathcsv)
 	}
 
+}
+
+func TestArgoCDOutputFormats(t *testing.T) {
+	helmRel := &release.Release{
+		Name:      "helm-rel",
+		Namespace: "default",
+		Chart:     &chart.Chart{Metadata: &chart.Metadata{Name: "nginx", Version: "1.0.0"}},
+	}
+	argoRel := &release.Release{
+		Name:      "argo-rel",
+		Namespace: "apps",
+		Chart: &chart.Chart{Metadata: &chart.Metadata{
+			Name:        "cert-manager",
+			Version:     "1.12.0",
+			Annotations: map[string]string{ArgoCDManagedAnnotation: "true"},
+		}},
+	}
+
+	out := NewOutputWithHelmReleases([]*release.Release{helmRel, argoRel})
+	out.IncludeAll = true
+	require.Len(t, out.HelmReleases, 2)
+	assert.False(t, out.HelmReleases[0].ArgoCD)
+	assert.True(t, out.HelmReleases[1].ArgoCD)
+
+	// JSON file
+	jsonPath := t.TempDir() + "/out.json"
+	require.NoError(t, out.ToFile(jsonPath))
+	rawJSON, err := os.ReadFile(jsonPath)
+	require.NoError(t, err)
+	var decoded Output
+	require.NoError(t, json.Unmarshal(rawJSON, &decoded))
+	assert.False(t, decoded.HelmReleases[0].ArgoCD)
+	assert.True(t, decoded.HelmReleases[1].ArgoCD)
+
+	// CSV file
+	csvPath := t.TempDir() + "/out.csv"
+	require.NoError(t, out.ToFile(csvPath))
+	f, err := os.Open(csvPath)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	rows, err := csv.NewReader(f).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, rows, 3)
+	assert.Equal(t, "ArgoCD", rows[0][len(rows[0])-1])
+	assert.Equal(t, "false", rows[1][len(rows[1])-1])
+	assert.Equal(t, "true", rows[2][len(rows[2])-1])
+
+	// Table stdout
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	out.Print(TableFormat, true, false)
+	_ = w.Close()
+	os.Stdout = origStdout
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	tableOut := buf.String()
+	assert.Contains(t, tableOut, "ArgoCD")
+	assert.Contains(t, tableOut, "argo-rel")
+	assert.Contains(t, tableOut, "true")
 }

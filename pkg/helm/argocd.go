@@ -19,6 +19,7 @@ import (
 	"regexp"
 	"strings"
 
+	"github.com/fairwindsops/nova/pkg/output"
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	release "helm.sh/helm/v4/pkg/release/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -174,9 +175,9 @@ func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) 
 			releaseName = app.GetName()
 		}
 		if includeRelease {
-			var annotations map[string]string
+			annotations := map[string]string{output.ArgoCDManagedAnnotation: "true"}
 			if repoURL, _, _ := unstructured.NestedString(src, "repoURL"); strings.TrimSpace(repoURL) != "" {
-				annotations = map[string]string{argoRepoURLAnnotation: normalizeRepoURL(repoURL)}
+				annotations[argoRepoURLAnnotation] = normalizeRepoURL(repoURL)
 			}
 			releases = append(releases, &release.Release{
 				Name:      releaseName,
@@ -320,9 +321,10 @@ func releaseFromObjectMeta(obj metav1.Object) (annotatedRelease, bool) {
 			Namespace: releaseNamespace,
 			Chart: &chart.Chart{
 				Metadata: &chart.Metadata{
-					Name:       chartName,
-					Version:    chartVersion,
-					AppVersion: labels["app.kubernetes.io/version"],
+					Name:        chartName,
+					Version:     chartVersion,
+					AppVersion:  labels["app.kubernetes.io/version"],
+					Annotations: map[string]string{output.ArgoCDManagedAnnotation: "true"},
 				},
 			},
 		},
