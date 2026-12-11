@@ -777,16 +777,18 @@ func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
 	t.Run("higher stars breaks tie", func(t *testing.T) {
 		pkgs := []ArtifactHubHelmPackage{
 			{
-				Name:       "my-chart",
-				Version:    "1.1.0",
-				Stars:      2,
-				Repository: ArtifactHubRepository{Name: "repo-a", VerifiedPublisher: true},
+				Name:              "my-chart",
+				Version:           "1.1.0",
+				Stars:             2,
+				AvailableVersions: []AvailableVersion{{Version: "1.0.0"}, {Version: "1.1.0"}},
+				Repository:        ArtifactHubRepository{Name: "repo-a", VerifiedPublisher: true},
 			},
 			{
-				Name:       "my-chart",
-				Version:    "1.2.0",
-				Stars:      5,
-				Repository: ArtifactHubRepository{Name: "repo-b", VerifiedPublisher: true},
+				Name:              "my-chart",
+				Version:           "1.2.0",
+				Stars:             5,
+				AvailableVersions: []AvailableVersion{{Version: "1.0.0"}, {Version: "1.2.0"}},
+				Repository:        ArtifactHubRepository{Name: "repo-b", VerifiedPublisher: true},
 			},
 		}
 		for range 20 {
@@ -802,21 +804,21 @@ func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
 				Name:              "my-chart",
 				Version:           "1.1.0",
 				Stars:             15,
-				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}},
+				AvailableVersions: []AvailableVersion{{Version: "1.0.0"}},
 				Repository:        ArtifactHubRepository{Name: "repo-a", VerifiedPublisher: true},
 			},
 			{
 				Name:              "my-chart",
 				Version:           "1.2.0",
 				Stars:             15,
-				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}, {Version: "1.2.0"}},
+				AvailableVersions: []AvailableVersion{{Version: "1.0.0"}, {Version: "1.2.0"}},
 				Repository:        ArtifactHubRepository{Name: "repo-z", VerifiedPublisher: true},
 			},
 			{
 				Name:              "my-chart",
 				Version:           "1.3.0",
 				Stars:             15,
-				AvailableVersions: []AvailableVersion{{Version: "1.1.0"}, {Version: "1.3.0"}},
+				AvailableVersions: []AvailableVersion{{Version: "1.0.0"}, {Version: "1.3.0"}},
 				Repository:        ArtifactHubRepository{Name: "repo-b", VerifiedPublisher: true},
 			},
 		}
@@ -825,5 +827,28 @@ func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
 			require.NotNil(t, out)
 			assert.Equal(t, "1.3.0", out.Latest.Version)
 		}
+	})
+
+	t.Run("metadata-less release does not match unrelated package on repo flags alone", func(t *testing.T) {
+		trivyRel := &release.Release{
+			Name:      "insights-agent",
+			Namespace: "insights-agent",
+			Chart: &chart.Chart{
+				Metadata: &chart.Metadata{Name: "trivy-server", Version: "0.28.2"},
+			},
+		}
+		unrelated := []ArtifactHubHelmPackage{
+			{
+				Name:              "trivy-server",
+				Version:           "0.1.0",
+				Stars:             20,
+				AvailableVersions: []AvailableVersion{{Version: "0.1.0"}},
+				Repository:        ArtifactHubRepository{Name: "some-repo", VerifiedPublisher: true, Official: true},
+			},
+		}
+		out := FindBestArtifactHubMatch(trivyRel, unrelated)
+		require.NotNil(t, out)
+		assert.Empty(t, out.Latest.Version)
+		assert.False(t, out.IsOld)
 	})
 }

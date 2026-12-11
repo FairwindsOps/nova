@@ -62,7 +62,7 @@ func FindBestArtifactHubMatch(clusterRelease *release.Release, ahubPackages []Ar
 	var highScore float32
 	var highScorePackage ArtifactHubHelmPackage
 	for k, score := range packageScores {
-		if useStars && packageStars[k] == highStars {
+		if score > 0 && useStars && packageStars[k] == highStars {
 			klog.V(10).Infof("adding a point to the highest star package: %s:%s", k.Repository, k.Name)
 			score++ // Add a point to the highest star package
 		}
@@ -116,23 +116,31 @@ var preferredRepositories = []string{"bitnami", "fairwinds-stable", "fairwinds-i
 
 func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) float32 {
 	var ret float32
-	if repoURL := release.Chart.Metadata.Annotations[argoRepoURLAnnotation]; repoURL != "" && pkg.Repository.URL != "" && normalizeRepoURL(pkg.Repository.URL) == repoURL {
-		klog.V(10).Infof("+5 score for %s repo URL match (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+	meta := release.Chart.Metadata
+	hasChartMeta := meta.Home != "" || meta.Description != "" || len(meta.Sources) > 0 || len(meta.Maintainers) > 0
+	matchedIdentity := false
+
+	if repoURL := meta.Annotations[argoRepoURLAnnotation]; repoURL != "" && pkg.Repository.URL != "" && normalizeRepoURL(pkg.Repository.URL) == repoURL {
+		klog.V(10).Infof("+5 score for %s repo URL match (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret += 5
+		matchedIdentity = true
 	}
-	if release.Chart.Metadata.Home != "" && release.Chart.Metadata.Home == pkg.HomeURL {
-		klog.V(10).Infof("+1 score for %s Home URL (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+	if meta.Home != "" && meta.Home == pkg.HomeURL {
+		klog.V(10).Infof("+1 score for %s Home URL (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
+		matchedIdentity = true
 	}
-	if release.Chart.Metadata.Description != "" && release.Chart.Metadata.Description == pkg.Description {
-		klog.V(10).Infof("+1 score for %s Description (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+	if meta.Description != "" && meta.Description == pkg.Description {
+		klog.V(10).Infof("+1 score for %s Description (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
+		matchedIdentity = true
 	}
 	for _, source := range pkg.Links {
 		if source.Name == "source" {
-			if containsString(release.Chart.Metadata.Sources, source.URL) {
-				klog.V(10).Infof("+1 score for %s source links (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+			if containsString(meta.Sources, source.URL) {
+				klog.V(10).Infof("+1 score for %s source links (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 				ret++
+				matchedIdentity = true
 			}
 		}
 	}
@@ -141,33 +149,41 @@ func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) 
 		pkgMaintainers[m.Name] = true
 	}
 	matchedMaintainers := 0
-	for _, m := range release.Chart.Metadata.Maintainers {
+	for _, m := range meta.Maintainers {
 		if pkgMaintainers[m.Name] {
 			matchedMaintainers++
 		}
 	}
 	if matchedMaintainers > 0 {
-		klog.V(10).Infof("+1 score for %s Maintainers (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		klog.V(10).Infof("+1 score for %s Maintainers (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
+		matchedIdentity = true
+	}
+	if clusterVersionExistsInPackage(meta.Version, pkg) {
+		klog.V(10).Infof("+1 score for %s, current version exists in available versions (ahub package %s)", meta.Name, pkg.Repository.Name)
+		ret++
+		matchedIdentity = true
+	}
+	// Without Chart.yaml metadata (e.g. ArgoCD-discovered releases), require at least
+	// one chart-identity match (repoURL or installed version in available_versions)
+	// so unrelated charts don't match purely on repo-level flags.
+	if !hasChartMeta && !matchedIdentity {
+		return 0
 	}
 	if pkg.Repository.VerifiedPublisher {
-		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
 	}
 	if pkg.Official {
-		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
 	}
 	if pkg.Repository.Official {
-		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
-		ret++
-	}
-	if clusterVersionExistsInPackage(release.Chart.Metadata.Version, pkg) {
-		klog.V(10).Infof("+1 score for %s, current version exists in available versions (ahub package %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		klog.V(10).Infof("+1 score for %s verified publisher (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret++
 	}
 	if containsString(preferredRepositories, pkg.Repository.Name) {
-		klog.V(10).Infof("+1.5 score for %s, preferred repo (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
+		klog.V(10).Infof("+1.5 score for %s, preferred repo (ahub package repo %s)", meta.Name, pkg.Repository.Name)
 		ret += 1.5
 	}
 	klog.V(10).Infof("calculated score repo: %s, release: %s, stars: %d, score: %f\n\n", pkg.Repository.Name, release.Name, pkg.Stars, ret)
