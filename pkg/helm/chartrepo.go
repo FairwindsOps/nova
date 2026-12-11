@@ -137,9 +137,6 @@ func (r *Repo) NewestVersion(releaseName string) *ChartRelease {
 
 // NewestChartVersion returns the newest chart release for the provided release name and version
 func (r *Repo) NewestChartVersion(currentChart *chart.Metadata) *ChartRelease {
-	if repoURL := currentChart.Annotations[argoRepoURLAnnotation]; repoURL != "" && r.URL != "" && normalizeRepoURL(r.URL) != repoURL {
-		return nil
-	}
 	for name, entries := range r.Charts.Entries {
 		if name == currentChart.Name {
 			var newest ChartRelease
@@ -167,8 +164,20 @@ func (r *Repo) NewestChartVersion(currentChart *chart.Metadata) *ChartRelease {
 
 // TryToFindNewestReleaseByChart will return the newest chart release given a collection of repos
 func TryToFindNewestReleaseByChart(chart *release.Release, repos []*Repo) *ChartRelease {
+	candidates := repos
+	if repoURL := chart.Chart.Metadata.Annotations[argoRepoURLAnnotation]; repoURL != "" {
+		var matched []*Repo
+		for _, repo := range repos {
+			if repoURLMatches(repoURL, repo.URL, chart.Chart.Metadata.Name) {
+				matched = append(matched, repo)
+			}
+		}
+		if len(matched) > 0 {
+			candidates = matched
+		}
+	}
 	var newestRelease *ChartRelease
-	for _, repo := range repos {
+	for _, repo := range candidates {
 		newestInRepo := repo.NewestChartVersion(chart.Chart.Metadata)
 		if newestInRepo == nil {
 			continue
@@ -193,13 +202,25 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 		validRepos := IsRepoIncluded(chart.Chart.Metadata.Name, helmRepos)
 		newest := TryToFindNewestReleaseByChart(chart, validRepos)
 		if newest != nil {
+			description := chart.Chart.Metadata.Description
+			if description == "" {
+				description = newest.Description
+			}
+			icon := chart.Chart.Metadata.Icon
+			if icon == "" {
+				icon = newest.Icon
+			}
+			home := chart.Chart.Metadata.Home
+			if home == "" {
+				home = newest.Home
+			}
 			rls := output.ReleaseOutput{
 				ReleaseName: chart.Name,
 				ChartName:   chart.Chart.Metadata.Name,
 				Namespace:   chart.Namespace,
-				Description: chart.Chart.Metadata.Description,
-				Icon:        chart.Chart.Metadata.Icon,
-				Home:        chart.Chart.Metadata.Home,
+				Description: description,
+				Icon:        icon,
+				Home:        home,
 				Installed: output.VersionInfo{
 					Version:     chart.Chart.Metadata.Version,
 					AppVersion:  chart.Chart.Metadata.AppVersion,

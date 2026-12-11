@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/fairwindsops/nova/pkg/kube"
@@ -92,8 +93,23 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	argoReleases, argoOwners, argoOK := h.getArgoCDReleases(ctx, namespace)
-	annotatedRaw, _ := h.getAnnotatedReleases(ctx, namespace)
+	var (
+		argoReleases []*release.Release
+		argoOwners   []releaseOwner
+		argoOK       bool
+		annotatedRaw []annotatedRelease
+		wg           sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		argoReleases, argoOwners, argoOK = h.getArgoCDReleases(ctx, namespace)
+	}()
+	go func() {
+		defer wg.Done()
+		annotatedRaw = h.getAnnotatedReleases(ctx, namespace)
+	}()
+	wg.Wait()
 	if secretsForbiddenErr != nil && !argoOK && len(annotatedRaw) == 0 {
 		return nil, secretsForbiddenErr
 	}

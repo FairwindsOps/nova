@@ -87,12 +87,20 @@ func isBetterArtifactHubTieBreak(candidate, current ArtifactHubHelmPackage) bool
 }
 
 func prepareOutput(release *release.Release, pkg ArtifactHubHelmPackage) *output.ReleaseOutput {
+	description := release.Chart.Metadata.Description
+	if description == "" {
+		description = pkg.Description
+	}
+	home := release.Chart.Metadata.Home
+	if home == "" {
+		home = pkg.HomeURL
+	}
 	return &output.ReleaseOutput{
 		ReleaseName: release.Name,
 		ChartName:   release.Chart.Metadata.Name,
 		Namespace:   release.Namespace,
-		Description: release.Chart.Metadata.Description,
-		Home:        release.Chart.Metadata.Home,
+		Description: description,
+		Home:        home,
 		Icon:        release.Chart.Metadata.Icon,
 		Installed: output.VersionInfo{
 			Version:     release.Chart.Metadata.Version,
@@ -120,9 +128,9 @@ func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) 
 	hasChartMeta := meta.Home != "" || meta.Description != "" || len(meta.Sources) > 0 || len(meta.Maintainers) > 0
 	matchedIdentity := false
 
-	if repoURL := meta.Annotations[argoRepoURLAnnotation]; repoURL != "" && pkg.Repository.URL != "" && normalizeRepoURL(pkg.Repository.URL) == repoURL {
-		klog.V(10).Infof("+5 score for %s repo URL match (ahub package repo %s)", meta.Name, pkg.Repository.Name)
-		ret += 5
+	if repoURL := meta.Annotations[argoRepoURLAnnotation]; repoURLMatches(repoURL, pkg.Repository.URL, meta.Name) {
+		klog.V(10).Infof("+10 score for %s repo URL match (ahub package repo %s)", meta.Name, pkg.Repository.Name)
+		ret += 10
 		matchedIdentity = true
 	}
 	if meta.Home != "" && meta.Home == pkg.HomeURL {

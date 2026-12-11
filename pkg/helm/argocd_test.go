@@ -353,8 +353,7 @@ func TestGetAnnotatedReleases(t *testing.T) {
 	)
 
 	h := &Helm{Kube: &kube.Connection{Client: cs}}
-	got, ok := h.getAnnotatedReleases(context.Background(), "")
-	require.True(t, ok)
+	got := h.getAnnotatedReleases(context.Background(), "")
 	require.Len(t, got, 4)
 
 	byName := make(map[string]*release.Release, len(got))
@@ -381,8 +380,7 @@ func TestGetAnnotatedReleases(t *testing.T) {
 	assert.Equal(t, "redis", byName["redis-argo"].Chart.Metadata.Name)
 	assert.Equal(t, "17.11.3", byName["redis-argo"].Chart.Metadata.Version)
 
-	cacheOnly, ok := h.getAnnotatedReleases(context.Background(), "cache")
-	require.True(t, ok)
+	cacheOnly := h.getAnnotatedReleases(context.Background(), "cache")
 	require.Len(t, cacheOnly, 1)
 	assert.Equal(t, "redis-argo", cacheOnly[0].rel.Name)
 }
@@ -702,26 +700,47 @@ func TestArgoCDRepoURLAndVPrefixMatching(t *testing.T) {
 		},
 	}
 
-	// ArtifactHub: repoURL match must beat bitnami (preferred + verified + official + stars).
+	// ArtifactHub: repoURL match must beat bitnami (preferred + verified + official + stars + matching version).
 	bitnamiPkg := ArtifactHubHelmPackage{
 		Name:              "redis",
 		Version:           "19.0.0",
 		Stars:             50,
 		Official:          true,
-		AvailableVersions: []AvailableVersion{{Version: "19.0.0"}},
+		AvailableVersions: []AvailableVersion{{Version: "17.11.3"}, {Version: "19.0.0"}},
 		Repository:        ArtifactHubRepository{Name: "bitnami", URL: "https://charts.bitnami.com/bitnami", VerifiedPublisher: true, Official: true},
 	}
 	dandyPkg := ArtifactHubHelmPackage{
 		Name:              "redis",
 		Version:           "17.12.0",
-		AvailableVersions: []AvailableVersion{{Version: "17.11.3"}, {Version: "17.12.0"}},
+		AvailableVersions: []AvailableVersion{{Version: "17.12.0"}},
 		Repository:        ArtifactHubRepository{Name: "dandydeveloper", URL: "https://dandydeveloper.github.io/charts/"},
 	}
 	ahOut := FindBestArtifactHubMatch(argoRel, []ArtifactHubHelmPackage{bitnamiPkg, dandyPkg})
 	require.NotNil(t, ahOut)
 	assert.Equal(t, "17.12.0", ahOut.Latest.Version)
 
-	// Custom repo: v-prefix mismatch and repoURL filtering.
+	// OCI repoURL matching: ArgoCD omits "oci://" while ArtifactHub includes "oci://" and "/<chart>".
+	ociRel := &release.Release{
+		Name:      "redis",
+		Namespace: "cache",
+		Chart: &chart.Chart{
+			Metadata: &chart.Metadata{
+				Name:        "redis",
+				Version:     "18.0.0",
+				Annotations: map[string]string{argoRepoURLAnnotation: "registry-1.docker.io/bitnamicharts"},
+			},
+		},
+	}
+	ociPkg := ArtifactHubHelmPackage{
+		Name:       "redis",
+		Version:    "18.5.0",
+		Repository: ArtifactHubRepository{Name: "bitnami-oci", URL: "oci://registry-1.docker.io/bitnamicharts/redis"},
+	}
+	ociOut := FindBestArtifactHubMatch(ociRel, []ArtifactHubHelmPackage{dandyPkg, ociPkg})
+	require.NotNil(t, ociOut)
+	assert.Equal(t, "18.5.0", ociOut.Latest.Version)
+
+	// Custom repo: v-prefix mismatch and repoURL preference (with mirror fallback when no repoURL matches).
 	wrongRepo := &Repo{
 		URL: "https://charts.bitnami.com/bitnami",
 		Charts: &ChartReleases{
@@ -742,6 +761,120 @@ func TestArgoCDRepoURLAndVPrefixMatching(t *testing.T) {
 	customOut := h.GetHelmReleasesVersion([]*Repo{wrongRepo, rightRepo}, []*release.Release{argoRel})
 	require.Len(t, customOut, 1)
 	assert.Equal(t, "17.12.0", customOut[0].Latest.Version)
+
+	mirrorRepo := &Repo{
+		URL: "https://mirror.internal/charts",
+		Charts: &ChartReleases{
+			Entries: map[string][]ChartRelease{
+				"redis": {{Name: "redis", Version: "17.11.3"}, {Name: "redis", Version: "17.13.0"}},
+			},
+		},
+	}
+	mirrorOut := h.GetHelmReleasesVersion([]*Repo{mirrorRepo}, []*release.Release{argoRel})
+	require.Len(t, mirrorOut, 1)
+	assert.Equal(t, "17.13.0", mirrorOut[0].Latest.Version)
+}
+
+func TestGetHelmReleasesNamespaceFilterSuppressesCrossNSArgoSubchart(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		&appsv1.DaemonSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "node-exporter",
+				Namespace: "kube-system",
+				Labels: map[string]string{
+					"helm.sh/chart": "prometheus-node-exporter-4.14.0",
+				},
+				Annotations: map[string]string{
+					"argocd.argoproj.io/tracking-id": "kube-prometheus-stack:apps/DaemonSet:kube-system/node-exporter",
+				},
+			},
+		},
+	)
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{argoAppGVR: "ApplicationList"},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "kube-prometheus-stack", "namespace": "argocd"},
+				"spec": map[string]any{
+					"destination": map[string]any{"server": "https://kubernetes.default.svc", "namespace": "monitoring"},
+					"source":      map[string]any{"chart": "kube-prometheus-stack", "targetRevision": "45.7.1"},
+				},
+			},
+		},
+	)
+
+	h := &Helm{Kube: &kube.Connection{Client: cs, DynamicClient: dynClient}}
+	got, err := h.GetHelmReleases("kube-system", nil, nil)
+	require.NoError(t, err)
+	assert.Empty(t, got)
+}
+
+func TestFilterOwnedAnnotatedReleasesAppsInAnyNamespaceNoCollision(t *testing.T) {
+	owners := []releaseOwner{
+		{name: "redis", namespace: "team-a", appNamespace: "team-a", isArgoApp: true},
+	}
+	annotated := []annotatedRelease{
+		{
+			argoApp:   "redis",
+			argoAppNS: "team-a",
+			rel: &release.Release{
+				Name:      "redis",
+				Namespace: "team-a",
+				Chart:     &chart.Chart{Metadata: &chart.Metadata{Name: "redis-sub", Version: "1.0.0"}},
+			},
+		},
+		{
+			argoApp:   "redis",
+			argoAppNS: "team-b",
+			rel: &release.Release{
+				Name:      "redis",
+				Namespace: "team-b",
+				Chart:     &chart.Chart{Metadata: &chart.Metadata{Name: "redis", Version: "17.11.3"}},
+			},
+		},
+	}
+
+	got := filterOwnedAnnotatedReleases(annotated, owners)
+	require.Len(t, got, 1)
+	assert.Equal(t, "team-b", got[0].Namespace)
+}
+
+func TestIsConcreteVersionPrereleaseAndBuild(t *testing.T) {
+	assert.True(t, isConcreteVersion("1.0.0-rc.1+build.1"))
+	assert.True(t, isConcreteVersion("v1.28.0-rke2r1+1"))
+	assert.False(t, isConcreteVersion("1.12.*"))
+	assert.False(t, isConcreteVersion("main"))
+}
+
+func TestReleasesFromArgoAppMismatchedSyncedRevisionsFallsBack(t *testing.T) {
+	app := unstructured.Unstructured{
+		Object: map[string]any{
+			"apiVersion": "argoproj.io/v1alpha1",
+			"kind":       "Application",
+			"metadata":   map[string]any{"name": "multi", "namespace": "argocd"},
+			"spec": map[string]any{
+				"destination": map[string]any{"namespace": "default"},
+				"sources": []any{
+					map[string]any{"chart": "chart-a", "targetRevision": "1.0.0"},
+					map[string]any{"chart": "chart-b", "targetRevision": "2.0.0"},
+				},
+			},
+			"status": map[string]any{
+				"sync": map[string]any{
+					// Stale revisions slice length != len(sources)
+					"revisions": []any{"9.9.9"},
+				},
+			},
+		},
+	}
+	rels, _ := releasesFromArgoApp(app, "")
+	require.Len(t, rels, 2)
+	assert.Equal(t, "1.0.0", rels[0].Chart.Metadata.Version)
+	assert.Equal(t, "2.0.0", rels[1].Chart.Metadata.Version)
 }
 
 func TestReleasesFromArgoAppSkipsTerminating(t *testing.T) {
