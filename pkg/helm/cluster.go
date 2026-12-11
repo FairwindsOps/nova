@@ -15,6 +15,7 @@
 package helm
 
 import (
+	"context"
 	"fmt"
 	"slices"
 
@@ -78,7 +79,11 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 		}
 		releases = append(releases, r)
 	}
-	return filterIgnoredReleases(releases, releaseIgnoreList, chartIgnoreList), nil
+	ctx := context.Background()
+	argoReleases := h.getArgoCDReleases(ctx, namespace)
+	annotatedReleases := h.getAnnotatedReleases(ctx, namespace)
+	merged := mergeReleases(releases, argoReleases, annotatedReleases)
+	return filterIgnoredReleases(merged, releaseIgnoreList, chartIgnoreList), nil
 }
 
 // OverrideDesiredVersion accepts a list of releases and overrides the version stored in the helm struct where required
