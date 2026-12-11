@@ -143,7 +143,7 @@ func (r *Repo) NewestChartVersion(currentChart *chart.Metadata) *ChartRelease {
 			repoHasCurrentVersion := false
 			for _, release := range entries {
 				if IsValidRelease(release.Version) {
-					if release.Version == currentChart.Version {
+					if versionsEqual(release.Version, currentChart.Version) {
 						repoHasCurrentVersion = checkChartsSimilarity(currentChart, &release)
 					}
 
@@ -164,8 +164,20 @@ func (r *Repo) NewestChartVersion(currentChart *chart.Metadata) *ChartRelease {
 
 // TryToFindNewestReleaseByChart will return the newest chart release given a collection of repos
 func TryToFindNewestReleaseByChart(chart *release.Release, repos []*Repo) *ChartRelease {
+	candidates := repos
+	if repoURL := chart.Chart.Metadata.Annotations[argoRepoURLAnnotation]; repoURL != "" {
+		var matched []*Repo
+		for _, repo := range repos {
+			if repoURLMatches(repoURL, repo.URL, chart.Chart.Metadata.Name) {
+				matched = append(matched, repo)
+			}
+		}
+		if len(matched) > 0 {
+			candidates = matched
+		}
+	}
 	var newestRelease *ChartRelease
-	for _, repo := range repos {
+	for _, repo := range candidates {
 		newestInRepo := repo.NewestChartVersion(chart.Chart.Metadata)
 		if newestInRepo == nil {
 			continue
@@ -190,13 +202,25 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 		validRepos := IsRepoIncluded(chart.Chart.Metadata.Name, helmRepos)
 		newest := TryToFindNewestReleaseByChart(chart, validRepos)
 		if newest != nil {
+			description := chart.Chart.Metadata.Description
+			if description == "" {
+				description = newest.Description
+			}
+			icon := chart.Chart.Metadata.Icon
+			if icon == "" {
+				icon = newest.Icon
+			}
+			home := chart.Chart.Metadata.Home
+			if home == "" {
+				home = newest.Home
+			}
 			rls := output.ReleaseOutput{
 				ReleaseName: chart.Name,
 				ChartName:   chart.Chart.Metadata.Name,
 				Namespace:   chart.Namespace,
-				Description: chart.Chart.Metadata.Description,
-				Icon:        chart.Chart.Metadata.Icon,
-				Home:        chart.Chart.Metadata.Home,
+				Description: description,
+				Icon:        icon,
+				Home:        home,
 				Installed: output.VersionInfo{
 					Version:     chart.Chart.Metadata.Version,
 					AppVersion:  chart.Chart.Metadata.AppVersion,
@@ -230,11 +254,11 @@ func (h *Helm) overrideDesiredVersion(rls *output.ReleaseOutput) {
 
 func checkChartsSimilarity(currentChartMeta *chart.Metadata, chartFromRepo *ChartRelease) bool {
 
-	if currentChartMeta.Home != chartFromRepo.Home {
+	if currentChartMeta.Home != "" && currentChartMeta.Home != chartFromRepo.Home {
 		return false
 	}
 
-	if currentChartMeta.Description != chartFromRepo.Description {
+	if currentChartMeta.Description != "" && currentChartMeta.Description != chartFromRepo.Description {
 		return false
 	}
 

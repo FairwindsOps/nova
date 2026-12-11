@@ -15,8 +15,11 @@
 package helm
 
 import (
+	"context"
 	"fmt"
 	"slices"
+	"sync"
+	"time"
 
 	"github.com/fairwindsops/nova/pkg/kube"
 	"github.com/fairwindsops/nova/pkg/output"
@@ -24,6 +27,7 @@ import (
 	release "helm.sh/helm/v4/pkg/release/v1"
 	helmstorage "helm.sh/helm/v4/pkg/storage"
 	helmdriver "helm.sh/helm/v4/pkg/storage/driver"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 )
 
@@ -64,21 +68,61 @@ func (h *Helm) GetReleaseOutput(namespace string, releaseIgnoreList []string, ch
 
 // GetHelmReleases returns a list of helm releases from the cluster
 func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, chartIgnoreList []string) ([]*release.Release, error) {
-	hs := helmdriver.NewSecrets(h.Kube.Client.CoreV1().Secrets(namespace))
-	helmClient := helmstorage.Init(hs)
-	deployed, err := helmClient.ListDeployed()
-	if err != nil {
-		return nil, err
-	}
-	releases := make([]*release.Release, 0, len(deployed))
-	for _, rel := range deployed {
-		r, ok := rel.(*release.Release)
-		if !ok || r == nil {
-			return nil, fmt.Errorf("unexpected helm release type %T", rel)
+	var releases []*release.Release
+	var secretsForbiddenErr error
+	if h.Kube != nil && h.Kube.Client != nil {
+		hs := helmdriver.NewSecrets(h.Kube.Client.CoreV1().Secrets(namespace))
+		helmClient := helmstorage.Init(hs)
+		deployed, err := helmClient.ListDeployed()
+		if err != nil {
+			if !apierrors.IsForbidden(err) {
+				return nil, err
+			}
+			secretsForbiddenErr = err
+			klog.Warningf("skipping Helm secret discovery (forbidden): %v", err)
+		} else {
+			releases = make([]*release.Release, 0, len(deployed))
+			for _, rel := range deployed {
+				r, ok := rel.(*release.Release)
+				if !ok || r == nil {
+					return nil, fmt.Errorf("unexpected helm release type %T", rel)
+				}
+				releases = append(releases, r)
+			}
 		}
-		releases = append(releases, r)
 	}
-	return filterIgnoredReleases(releases, releaseIgnoreList, chartIgnoreList), nil
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	var (
+		argoReleases []*release.Release
+		argoOwners   []releaseOwner
+		argoOK       bool
+		annotatedRaw []annotatedRelease
+		wg           sync.WaitGroup
+	)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		argoReleases, argoOwners, argoOK = h.getArgoCDReleases(ctx, namespace)
+	}()
+	go func() {
+		defer wg.Done()
+		annotatedRaw = h.getAnnotatedReleases(ctx, namespace)
+	}()
+	wg.Wait()
+	if secretsForbiddenErr != nil && !argoOK && len(annotatedRaw) == 0 {
+		return nil, secretsForbiddenErr
+	}
+	owners := make([]releaseOwner, 0, len(releases)+len(argoOwners))
+	for _, r := range releases {
+		if r != nil {
+			owners = append(owners, releaseOwner{name: r.Name, namespace: r.Namespace})
+		}
+	}
+	owners = append(owners, argoOwners...)
+	annotatedReleases := filterOwnedAnnotatedReleases(annotatedRaw, owners)
+	merged := mergeReleases(releases, argoReleases, annotatedReleases)
+	return filterIgnoredReleases(merged, releaseIgnoreList, chartIgnoreList), nil
 }
 
 // OverrideDesiredVersion accepts a list of releases and overrides the version stored in the helm struct where required
