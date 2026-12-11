@@ -37,14 +37,24 @@ var (
 		Version:  "v1alpha1",
 		Resource: "applications",
 	}
-	semver3Re = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+_][0-9A-Za-z._-]+)?$`)
-	semver2Re = regexp.MustCompile(`^v?\d+\.\d+(?:[-+_][0-9A-Za-z._-]+)?$`)
+	semver3Re      = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`)
+	semver2Re      = regexp.MustCompile(`^v?\d+\.\d+(?:[-+][0-9A-Za-z.-]+)?$`)
+	labelSemver3Re = regexp.MustCompile(`^v?\d+\.\d+\.\d+(?:[-+_][0-9A-Za-z._-]+)?$`)
+	labelSemver2Re = regexp.MustCompile(`^v?\d+\.\d+(?:[-+_][0-9A-Za-z._-]+)?$`)
 )
 
+type releaseOwner struct {
+	name      string
+	namespace string
+}
+
 // getArgoCDReleases discovers Helm charts deployed via ArgoCD Application CRDs.
-func (h *Helm) getArgoCDReleases(ctx context.Context, namespace string) []*release.Release {
+// It also returns the set of (ownerName, namespace) keys owned by those Applications
+// (including both helm.releaseName and Application metadata.name) and whether the
+// API list succeeded.
+func (h *Helm) getArgoCDReleases(ctx context.Context, namespace string) ([]*release.Release, []releaseOwner, bool) {
 	if h.Kube == nil || h.Kube.DynamicClient == nil {
-		return nil
+		return nil, nil, false
 	}
 	appList, err := h.Kube.DynamicClient.Resource(argoAppGVR).Namespace(metav1.NamespaceAll).List(ctx, metav1.ListOptions{})
 	if err != nil && apierrors.IsForbidden(err) && namespace != "" {
@@ -53,45 +63,56 @@ func (h *Helm) getArgoCDReleases(ctx context.Context, namespace string) []*relea
 	if err != nil {
 		if apierrors.IsNotFound(err) || meta.IsNoMatchError(err) {
 			klog.V(3).Infof("skipping ArgoCD Application discovery: %v", err)
-			return nil
+			return nil, nil, false
 		}
 		if apierrors.IsForbidden(err) {
 			klog.V(2).Infof("skipping ArgoCD Application discovery (forbidden): %v", err)
-			return nil
+			return nil, nil, false
 		}
 		klog.Warningf("error listing ArgoCD Applications: %v", err)
-		return nil
+		return nil, nil, false
 	}
 
 	var releases []*release.Release
+	var owners []releaseOwner
 	for _, item := range appList.Items {
-		releases = append(releases, releasesFromArgoApp(item, namespace)...)
+		rels, appOwners := releasesFromArgoApp(item, namespace)
+		releases = append(releases, rels...)
+		owners = append(owners, appOwners...)
 	}
-	return releases
+	return releases, owners, true
 }
 
 func isInClusterDestination(app unstructured.Unstructured) bool {
 	server, _, _ := unstructured.NestedString(app.Object, "spec", "destination", "server")
 	name, _, _ := unstructured.NestedString(app.Object, "spec", "destination", "name")
-	server = strings.TrimRight(strings.TrimSpace(server), "/")
+	server = strings.ToLower(strings.TrimRight(strings.TrimSpace(server), "/"))
 	name = strings.TrimSpace(name)
 
 	if server == "" && name == "" {
 		return true
 	}
 	if server != "" {
-		return server == argoInClusterServer
+		switch server {
+		case argoInClusterServer,
+			argoInClusterServer + ":443",
+			argoInClusterServer + ".cluster.local",
+			argoInClusterServer + ".cluster.local:443":
+			return true
+		default:
+			return false
+		}
 	}
 	return name == "in-cluster"
 }
 
-func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) []*release.Release {
+func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) ([]*release.Release, []releaseOwner) {
 	if !isInClusterDestination(app) {
-		return nil
+		return nil, nil
 	}
 	destNamespace, _, _ := unstructured.NestedString(app.Object, "spec", "destination", "namespace")
 	if filterNamespace != "" && destNamespace != filterNamespace {
-		return nil
+		return nil, nil
 	}
 
 	// ArgoCD ignores spec.source when spec.sources is non-empty.
@@ -112,6 +133,7 @@ func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) 
 	}
 
 	var releases []*release.Release
+	var owners []releaseOwner
 	for i, src := range sources {
 		chartName, _, _ := unstructured.NestedString(src, "chart")
 		if chartName == "" {
@@ -143,19 +165,24 @@ func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) 
 				},
 			},
 		})
+		owners = append(owners, releaseOwner{name: releaseName, namespace: destNamespace})
+		if appName := app.GetName(); appName != "" && appName != releaseName {
+			owners = append(owners, releaseOwner{name: appName, namespace: destNamespace})
+		}
 	}
-	return releases
+	return releases, owners
 }
 
 func isConcreteVersion(v string) bool {
 	return semver3Re.MatchString(v) || semver2Re.MatchString(v)
 }
 
-// getAnnotatedReleases discovers Helm charts from workload labels/annotations
-// (e.g. helm.sh/chart, meta.helm.sh/release-name, argocd.argoproj.io/instance).
-func (h *Helm) getAnnotatedReleases(ctx context.Context, namespace string) []*release.Release {
+// getAnnotatedReleases discovers Helm charts from ArgoCD-managed workload
+// labels/annotations (helm.sh/chart + argocd.argoproj.io/tracking-id or instance).
+// It also returns whether at least one Kubernetes list call succeeded.
+func (h *Helm) getAnnotatedReleases(ctx context.Context, namespace string) ([]*release.Release, bool) {
 	if h.Kube == nil || h.Kube.Client == nil {
-		return nil
+		return nil, false
 	}
 	var releases []*release.Release
 	collect := func(obj metav1.Object) {
@@ -176,21 +203,27 @@ func (h *Helm) getAnnotatedReleases(ctx context.Context, namespace string) []*re
 		klog.Warningf("error listing %s for helm annotations: %v", kind, err)
 	}
 
-	if list, err := h.Kube.Client.AppsV1().Deployments(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+	listOpts := metav1.ListOptions{LabelSelector: "helm.sh/chart"}
+	anyOK := false
+
+	if list, err := h.Kube.Client.AppsV1().Deployments(namespace).List(ctx, listOpts); err == nil {
+		anyOK = true
 		for i := range list.Items {
 			collect(&list.Items[i])
 		}
 	} else {
 		logListErr("deployments", err)
 	}
-	if list, err := h.Kube.Client.AppsV1().DaemonSets(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+	if list, err := h.Kube.Client.AppsV1().DaemonSets(namespace).List(ctx, listOpts); err == nil {
+		anyOK = true
 		for i := range list.Items {
 			collect(&list.Items[i])
 		}
 	} else {
 		logListErr("daemonsets", err)
 	}
-	if list, err := h.Kube.Client.AppsV1().StatefulSets(namespace).List(ctx, metav1.ListOptions{}); err == nil {
+	if list, err := h.Kube.Client.AppsV1().StatefulSets(namespace).List(ctx, listOpts); err == nil {
+		anyOK = true
 		for i := range list.Items {
 			collect(&list.Items[i])
 		}
@@ -198,17 +231,23 @@ func (h *Helm) getAnnotatedReleases(ctx context.Context, namespace string) []*re
 		logListErr("statefulsets", err)
 	}
 
-	return releases
+	return releases, anyOK
 }
 
 func releaseFromObjectMeta(obj metav1.Object) *release.Release {
 	labels := obj.GetLabels()
 	annotations := obj.GetAnnotations()
 
-	chartLabel := labels["helm.sh/chart"]
-	if chartLabel == "" {
-		chartLabel = annotations["helm.sh/chart"]
+	argoApp := firstNonEmpty(
+		argoTrackingAppName(annotations["argocd.argoproj.io/tracking-id"]),
+		annotations["argocd.argoproj.io/instance"],
+		labels["argocd.argoproj.io/instance"],
+	)
+	if argoApp == "" {
+		return nil
 	}
+
+	chartLabel := labels["helm.sh/chart"]
 	if chartLabel == "" {
 		return nil
 	}
@@ -219,9 +258,7 @@ func releaseFromObjectMeta(obj metav1.Object) *release.Release {
 
 	releaseName := firstNonEmpty(
 		annotations["meta.helm.sh/release-name"],
-		argoTrackingAppName(annotations["argocd.argoproj.io/tracking-id"]),
-		annotations["argocd.argoproj.io/instance"],
-		labels["argocd.argoproj.io/instance"],
+		argoApp,
 		labels["app.kubernetes.io/instance"],
 		chartName,
 	)
@@ -248,30 +285,42 @@ func argoTrackingAppName(trackingID string) string {
 	if !ok {
 		return ""
 	}
-	return strings.TrimSpace(app)
+	app = strings.TrimSpace(app)
+	// ArgoCD apps-in-any-namespace format: "<appNamespace>_<appName>:..."
+	if _, name, hasNS := strings.Cut(app, "_"); hasNS && name != "" {
+		return strings.TrimSpace(name)
+	}
+	return app
 }
 
 // filterOwnedAnnotatedReleases drops annotated releases whose (releaseName, namespace)
-// already belongs to a Helm secret release, preventing umbrella subchart workloads
-// (e.g. grafana inside kube-prometheus-stack) from appearing as separate releases.
-func filterOwnedAnnotatedReleases(annotated, helmReleases []*release.Release) []*release.Release {
-	if len(helmReleases) == 0 || len(annotated) == 0 {
+// already belongs to a Helm secret or ArgoCD Application release, preventing umbrella
+// subchart workloads and custom-releaseName ArgoCD workloads from leaking or duplicating.
+func filterOwnedAnnotatedReleases(annotated []*release.Release, owners []releaseOwner) []*release.Release {
+	if len(owners) == 0 || len(annotated) == 0 {
 		return annotated
 	}
-	type ownerKey struct{ name, namespace string }
-	owned := make(map[ownerKey]struct{}, len(helmReleases))
-	for _, r := range helmReleases {
-		if r == nil {
+	owned := make(map[releaseOwner]struct{}, len(owners))
+	ownedAnyNS := make(map[string]struct{})
+	for _, o := range owners {
+		if o.name == "" {
 			continue
 		}
-		owned[ownerKey{r.Name, r.Namespace}] = struct{}{}
+		if o.namespace == "" {
+			ownedAnyNS[o.name] = struct{}{}
+		} else {
+			owned[o] = struct{}{}
+		}
 	}
 	filtered := make([]*release.Release, 0, len(annotated))
 	for _, r := range annotated {
 		if r == nil {
 			continue
 		}
-		if _, exists := owned[ownerKey{r.Name, r.Namespace}]; exists {
+		if _, exists := owned[releaseOwner{r.Name, r.Namespace}]; exists {
+			continue
+		}
+		if _, exists := ownedAnyNS[r.Name]; exists {
 			continue
 		}
 		filtered = append(filtered, r)
@@ -282,14 +331,14 @@ func filterOwnedAnnotatedReleases(annotated, helmReleases []*release.Release) []
 // parseHelmChartLabel splits a helm.sh/chart value like "cert-manager-v1.12.0"
 // into ("cert-manager", "v1.12.0", true). Scans right-to-left so version-like
 // segments inside the chart name (e.g. "app-1.2.3-operator-4.5.6") are not
-// misparsed as the chart version.
+// misparsed as the chart version, and restores "+" build metadata from "_".
 func parseHelmChartLabel(val string) (string, string, bool) {
-	for _, re := range []*regexp.Regexp{semver3Re, semver2Re} {
+	for _, re := range []*regexp.Regexp{labelSemver3Re, labelSemver2Re} {
 		for i := len(val) - 1; i > 0; i-- {
 			if val[i] == '-' && i+1 < len(val) {
 				ver := val[i+1:]
 				if re.MatchString(ver) {
-					return val[:i], ver, true
+					return val[:i], strings.Replace(ver, "_", "+", 1), true
 				}
 			}
 		}

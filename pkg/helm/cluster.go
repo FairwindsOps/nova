@@ -68,6 +68,7 @@ func (h *Helm) GetReleaseOutput(namespace string, releaseIgnoreList []string, ch
 // GetHelmReleases returns a list of helm releases from the cluster
 func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, chartIgnoreList []string) ([]*release.Release, error) {
 	var releases []*release.Release
+	var secretsForbiddenErr error
 	if h.Kube != nil && h.Kube.Client != nil {
 		hs := helmdriver.NewSecrets(h.Kube.Client.CoreV1().Secrets(namespace))
 		helmClient := helmstorage.Init(hs)
@@ -76,6 +77,7 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 			if !apierrors.IsForbidden(err) {
 				return nil, err
 			}
+			secretsForbiddenErr = err
 			klog.V(2).Infof("skipping Helm secret discovery (forbidden): %v", err)
 		} else {
 			releases = make([]*release.Release, 0, len(deployed))
@@ -90,8 +92,19 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	argoReleases := h.getArgoCDReleases(ctx, namespace)
-	annotatedReleases := filterOwnedAnnotatedReleases(h.getAnnotatedReleases(ctx, namespace), releases)
+	argoReleases, argoOwners, argoOK := h.getArgoCDReleases(ctx, namespace)
+	annotatedRaw, annotatedOK := h.getAnnotatedReleases(ctx, namespace)
+	if secretsForbiddenErr != nil && !argoOK && !annotatedOK {
+		return nil, secretsForbiddenErr
+	}
+	owners := make([]releaseOwner, 0, len(releases)+len(argoOwners))
+	for _, r := range releases {
+		if r != nil {
+			owners = append(owners, releaseOwner{name: r.Name, namespace: r.Namespace})
+		}
+	}
+	owners = append(owners, argoOwners...)
+	annotatedReleases := filterOwnedAnnotatedReleases(annotatedRaw, owners)
 	merged := mergeReleases(releases, argoReleases, annotatedReleases)
 	return filterIgnoredReleases(merged, releaseIgnoreList, chartIgnoreList), nil
 }

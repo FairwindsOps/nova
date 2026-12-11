@@ -44,7 +44,7 @@ func TestParseHelmChartLabel(t *testing.T) {
 		{"cert-manager-v1.12.0", "cert-manager", "v1.12.0", true},
 		{"ingress-nginx-4.7.1", "ingress-nginx", "4.7.1", true},
 		{"my-chart-1.0.0-alpha.1", "my-chart", "1.0.0-alpha.1", true},
-		{"my-chart-1.2.3_build.1", "my-chart", "1.2.3_build.1", true},
+		{"my-chart-1.2.3_build.1", "my-chart", "1.2.3+build.1", true},
 		{"app-1.2.3-operator-4.5.6", "app-1.2.3-operator", "4.5.6", true},
 		{"my-chart-2.0-1.2", "my-chart-2.0", "1.2", true},
 		{"chart-2.0-1.0.0", "chart-2.0", "1.0.0", true},
@@ -195,18 +195,49 @@ func TestGetArgoCDReleases(t *testing.T) {
 
 	h := &Helm{Kube: &kube.Connection{DynamicClient: dynClient}}
 
-	all := h.getArgoCDReleases(context.Background(), "")
+	all, _, ok := h.getArgoCDReleases(context.Background(), "")
+	require.True(t, ok)
 	require.Len(t, all, 3)
 
-	filtered := h.getArgoCDReleases(context.Background(), "cert-manager")
+	filtered, _, ok := h.getArgoCDReleases(context.Background(), "cert-manager")
+	require.True(t, ok)
 	require.Len(t, filtered, 1)
 	assert.Equal(t, "cert-manager", filtered[0].Name)
 	assert.Equal(t, "cert-manager", filtered[0].Namespace)
 	assert.Equal(t, "cert-manager", filtered[0].Chart.Metadata.Name)
 	assert.Equal(t, "v1.12.3", filtered[0].Chart.Metadata.Version)
 
-	argocdNS := h.getArgoCDReleases(context.Background(), "argocd")
+	argocdNS, _, ok := h.getArgoCDReleases(context.Background(), "argocd")
+	require.True(t, ok)
 	assert.Empty(t, argocdNS)
+}
+
+func TestIsInClusterDestination(t *testing.T) {
+	cases := []struct {
+		server string
+		name   string
+		want   bool
+	}{
+		{"https://kubernetes.default.svc", "", true},
+		{"https://kubernetes.default.svc:443", "", true},
+		{"https://kubernetes.default.svc.cluster.local:443/", "", true},
+		{"", "in-cluster", true},
+		{"https://spoke.example.com", "", false},
+		{"", "spoke-cluster", false},
+	}
+	for _, tc := range cases {
+		app := unstructured.Unstructured{
+			Object: map[string]any{
+				"spec": map[string]any{
+					"destination": map[string]any{
+						"server": tc.server,
+						"name":   tc.name,
+					},
+				},
+			},
+		}
+		assert.Equal(t, tc.want, isInClusterDestination(app), "server=%q name=%q", tc.server, tc.name)
+	}
 }
 
 func TestGetArgoCDReleasesNamespaceFallbackOnForbidden(t *testing.T) {
@@ -244,13 +275,24 @@ func TestGetArgoCDReleasesNamespaceFallbackOnForbidden(t *testing.T) {
 	})
 
 	h := &Helm{Kube: &kube.Connection{DynamicClient: dynClient}}
-	got := h.getArgoCDReleases(context.Background(), "team-a")
+	got, _, ok := h.getArgoCDReleases(context.Background(), "team-a")
+	require.True(t, ok)
 	require.Len(t, got, 1)
 	assert.Equal(t, "polaris", got[0].Chart.Metadata.Name)
 }
 
 func TestGetAnnotatedReleases(t *testing.T) {
 	cs := fake.NewSimpleClientset(
+		// Non-ArgoCD workload (e.g. EKS managed addon) should be ignored.
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "coredns",
+				Namespace: "kube-system",
+				Labels: map[string]string{
+					"helm.sh/chart": "coredns-1.50.4",
+				},
+			},
+		},
 		&appsv1.Deployment{
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "ingress-nginx-controller",
@@ -263,6 +305,7 @@ func TestGetAnnotatedReleases(t *testing.T) {
 				Annotations: map[string]string{
 					"meta.helm.sh/release-name":      "ingress-nginx",
 					"meta.helm.sh/release-namespace": "ingress-nginx",
+					"argocd.argoproj.io/instance":    "ingress-nginx",
 				},
 			},
 		},
@@ -271,10 +314,10 @@ func TestGetAnnotatedReleases(t *testing.T) {
 				Name:      "datadog-agent",
 				Namespace: "datadog",
 				Labels: map[string]string{
+					"helm.sh/chart":              "datadog-3.30.0",
 					"app.kubernetes.io/instance": "datadog-component",
 				},
 				Annotations: map[string]string{
-					"helm.sh/chart":               "datadog-3.30.0",
 					"argocd.argoproj.io/instance": "datadog-argo",
 				},
 			},
@@ -287,7 +330,8 @@ func TestGetAnnotatedReleases(t *testing.T) {
 					"helm.sh/chart": "redis-17.11.3",
 				},
 				Annotations: map[string]string{
-					"argocd.argoproj.io/tracking-id": "redis-argo:apps/StatefulSet:cache/redis-master",
+					// Apps-in-any-namespace tracking-id format: "<appNamespace>_<appName>:..."
+					"argocd.argoproj.io/tracking-id": "team-a_redis-argo:apps/StatefulSet:cache/redis-master",
 				},
 			},
 		},
@@ -302,19 +346,23 @@ func TestGetAnnotatedReleases(t *testing.T) {
 				Annotations: map[string]string{
 					"meta.helm.sh/release-name":      "other",
 					"meta.helm.sh/release-namespace": "other-ns",
+					"argocd.argoproj.io/instance":    "other",
 				},
 			},
 		},
 	)
 
 	h := &Helm{Kube: &kube.Connection{Client: cs}}
-	got := h.getAnnotatedReleases(context.Background(), "")
+	got, ok := h.getAnnotatedReleases(context.Background(), "")
+	require.True(t, ok)
 	require.Len(t, got, 4)
 
 	byName := make(map[string]*release.Release, len(got))
 	for _, r := range got {
 		byName[r.Name] = r
 	}
+
+	assert.NotContains(t, byName, "coredns")
 
 	require.Contains(t, byName, "ingress-nginx")
 	assert.Equal(t, "ingress-nginx", byName["ingress-nginx"].Chart.Metadata.Name)
@@ -327,26 +375,21 @@ func TestGetAnnotatedReleases(t *testing.T) {
 	assert.Equal(t, "datadog", byName["datadog-argo"].Chart.Metadata.Name)
 	assert.Equal(t, "3.30.0", byName["datadog-argo"].Chart.Metadata.Version)
 
-	// argocd.argoproj.io/tracking-id should extract app name.
+	// argocd.argoproj.io/tracking-id with namespace prefix should extract app name.
 	require.Contains(t, byName, "redis-argo")
 	assert.Equal(t, "cache", byName["redis-argo"].Namespace)
 	assert.Equal(t, "redis", byName["redis-argo"].Chart.Metadata.Name)
 	assert.Equal(t, "17.11.3", byName["redis-argo"].Chart.Metadata.Version)
 
-	cacheOnly := h.getAnnotatedReleases(context.Background(), "cache")
+	cacheOnly, ok := h.getAnnotatedReleases(context.Background(), "cache")
+	require.True(t, ok)
 	require.Len(t, cacheOnly, 1)
 	assert.Equal(t, "redis-argo", cacheOnly[0].Name)
 }
 
 func TestFilterOwnedAnnotatedReleasesDropsSubcharts(t *testing.T) {
-	helmSecrets := []*release.Release{
-		{
-			Name:      "kube-prometheus-stack",
-			Namespace: "monitoring",
-			Chart: &chart.Chart{
-				Metadata: &chart.Metadata{Name: "kube-prometheus-stack", Version: "56.0.0"},
-			},
-		},
+	owners := []releaseOwner{
+		{name: "kube-prometheus-stack", namespace: "monitoring"},
 	}
 	annotated := []*release.Release{
 		{
@@ -365,7 +408,7 @@ func TestFilterOwnedAnnotatedReleasesDropsSubcharts(t *testing.T) {
 		},
 	}
 
-	got := filterOwnedAnnotatedReleases(annotated, helmSecrets)
+	got := filterOwnedAnnotatedReleases(annotated, owners)
 	require.Len(t, got, 1)
 	assert.Equal(t, "standalone", got[0].Name)
 }
@@ -514,4 +557,128 @@ func TestArgoCDReleaseMatchesCustomRepoAndArtifactHub(t *testing.T) {
 	require.NotNil(t, ahOut)
 	assert.Equal(t, "1.14.0", ahOut.Latest.Version)
 	assert.True(t, ahOut.IsOld)
+}
+
+func TestGetHelmReleasesArgoUmbrellaAndCustomReleaseName(t *testing.T) {
+	cs := fake.NewSimpleClientset(
+		// Subchart workload of ArgoCD-deployed umbrella chart "insights-agent".
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "insights-admission",
+				Namespace: "insights-agent",
+				Labels: map[string]string{
+					"helm.sh/chart": "insights-admission-2.2.0",
+				},
+				Annotations: map[string]string{
+					"argocd.argoproj.io/tracking-id": "insights-agent:apps/Deployment:insights-agent/insights-admission",
+				},
+			},
+		},
+		// Workload of ArgoCD app "cert-manager-app" whose helm.releaseName is "cert-manager".
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cert-manager",
+				Namespace: "cert-manager",
+				Labels: map[string]string{
+					"helm.sh/chart": "cert-manager-v1.12.0",
+				},
+				Annotations: map[string]string{
+					"argocd.argoproj.io/tracking-id": "cert-manager-app:apps/Deployment:cert-manager/cert-manager",
+				},
+			},
+		},
+	)
+
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{argoAppGVR: "ApplicationList"},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "insights-agent", "namespace": "argocd"},
+				"spec": map[string]any{
+					"destination": map[string]any{"server": "https://kubernetes.default.svc", "namespace": "insights-agent"},
+					"source":      map[string]any{"chart": "insights-agent", "targetRevision": "2.15.0"},
+				},
+			},
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "cert-manager-app", "namespace": "argocd"},
+				"spec": map[string]any{
+					"destination": map[string]any{"server": "https://kubernetes.default.svc", "namespace": "cert-manager"},
+					"source": map[string]any{
+						"chart":          "cert-manager",
+						"targetRevision": "v1.12.0",
+						"helm":           map[string]any{"releaseName": "cert-manager"},
+					},
+				},
+			},
+		},
+	)
+
+	h := &Helm{Kube: &kube.Connection{Client: cs, DynamicClient: dynClient}}
+	got, err := h.GetHelmReleases("", nil, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 2)
+
+	names := []string{got[0].Name, got[1].Name}
+	assert.ElementsMatch(t, []string{"insights-agent", "cert-manager"}, names)
+}
+
+func TestGetHelmReleasesAllForbiddenReturnsError(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "*", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(action.GetResource().GroupResource(), "", nil)
+	})
+
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{argoAppGVR: "ApplicationList"},
+	)
+	dynClient.PrependReactor("list", "applications", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(argoAppGVR.GroupResource(), "", nil)
+	})
+
+	h := &Helm{Kube: &kube.Connection{Client: cs, DynamicClient: dynClient}}
+	_, err := h.GetHelmReleases("", nil, nil)
+	require.Error(t, err)
+	assert.True(t, apierrors.IsForbidden(err))
+}
+
+func TestFindBestArtifactHubMatchDeterministicTieBreak(t *testing.T) {
+	rel := &release.Release{
+		Name:      "aws-ebs-csi-driver",
+		Namespace: "aws-ebs-csi-driver",
+		Chart: &chart.Chart{
+			Metadata: &chart.Metadata{Name: "aws-ebs-csi-driver", Version: "2.21.0"},
+		},
+	}
+	pkgs := []ArtifactHubHelmPackage{
+		{
+			Name:              "aws-ebs-csi-driver",
+			Version:           "2.17.4",
+			Stars:             0,
+			AvailableVersions: []AvailableVersion{{Version: "2.17.4"}},
+			Repository:        ArtifactHubRepository{Name: "fork-repo", VerifiedPublisher: true},
+		},
+		{
+			Name:              "aws-ebs-csi-driver",
+			Version:           "2.69.0",
+			Stars:             5,
+			AvailableVersions: []AvailableVersion{{Version: "2.21.0"}, {Version: "2.69.0"}},
+			Repository:        ArtifactHubRepository{Name: "aws-ebs-csi-driver", VerifiedPublisher: true},
+		},
+	}
+
+	for range 20 {
+		out := FindBestArtifactHubMatch(rel, pkgs)
+		require.NotNil(t, out)
+		assert.Equal(t, "2.69.0", out.Latest.Version)
+	}
 }

@@ -68,13 +68,24 @@ func FindBestArtifactHubMatch(clusterRelease *release.Release, ahubPackages []Ar
 			klog.V(10).Infof("adding a point to the highest star package: %s:%s", k.Repository, k.Name)
 			score++ // Add a point to the highest star package
 		}
-		if score > highScore {
+		candidate := packagesByName[k]
+		if score > highScore || (score == highScore && score > 0 && isBetterArtifactHubTieBreak(candidate, highScorePackage)) {
 			highScore = score
-			highScorePackage = packagesByName[k]
+			highScorePackage = candidate
 		}
 	}
 	klog.V(10).Infof("highScore for '%s': %f, highScorePackage Repo: %s", clusterRelease.Chart.Metadata.Name, highScore, highScorePackage.Repository.Name)
 	return prepareOutput(clusterRelease, highScorePackage)
+}
+
+func isBetterArtifactHubTieBreak(candidate, current ArtifactHubHelmPackage) bool {
+	if candidate.Stars != current.Stars {
+		return candidate.Stars > current.Stars
+	}
+	if len(candidate.AvailableVersions) != len(current.AvailableVersions) {
+		return len(candidate.AvailableVersions) > len(current.AvailableVersions)
+	}
+	return candidate.Repository.Name < current.Repository.Name
 }
 
 func prepareOutput(release *release.Release, pkg ArtifactHubHelmPackage) *output.ReleaseOutput {
