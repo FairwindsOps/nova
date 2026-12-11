@@ -42,6 +42,19 @@ Global Flags:
 
 If you would like to use nova to find outdated releases from charts in private helm repositories, please use the `--url` flag to point to that registry. Any authentication should be already configured in your local `helm repo` settings. Additionally, you may want to set `--poll-artifacthub=false` if there are no releases from public repositories that you wish to find.
 
+## ArgoCD Support
+
+Nova automatically discovers Helm charts deployed via ArgoCD in addition to standard Helm release secrets:
+
+1. **ArgoCD `Application` CRDs (`argoproj.io/v1alpha1`)**: Discovers in-cluster single-source and multi-source Helm chart applications (including OCI chart repos). Remote spoke-cluster applications are skipped on the hub cluster; run Nova on the spoke cluster instead.
+2. **ArgoCD-managed workload fallback**: For Git-based Helm charts or spoke clusters where `Application` CRDs are not present or readable, Nova inspects `Deployments`, `DaemonSets`, and `StatefulSets` with `helm.sh/chart` labels and `argocd.argoproj.io/tracking-id` or `argocd.argoproj.io/instance` annotations/labels. (Workloads tracked solely via `app.kubernetes.io/instance` without ArgoCD tracking annotations/labels, or CronJob-only charts without an `Application` CRD, are not detected.)
+
+### Optional RBAC Permissions
+- `argoproj.io` `applications` (`list`) for CRD discovery.
+- `apps` `deployments`, `daemonsets`, `statefulsets` (`list`) for workload fallback.
+
+If any of these permissions are missing or the ArgoCD CRD is not installed, Nova skips that source gracefully.
+
 ## Generate Config
 
 If you would like to generate a config file with all of the defaults for Nova, you can do that:
