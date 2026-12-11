@@ -230,11 +230,11 @@ func (h *Helm) overrideDesiredVersion(rls *output.ReleaseOutput) {
 
 func checkChartsSimilarity(currentChartMeta *chart.Metadata, chartFromRepo *ChartRelease) bool {
 
-	if currentChartMeta.Home != chartFromRepo.Home {
+	if currentChartMeta.Home != "" && currentChartMeta.Home != chartFromRepo.Home {
 		return false
 	}
 
-	if currentChartMeta.Description != chartFromRepo.Description {
+	if currentChartMeta.Description != "" && currentChartMeta.Description != chartFromRepo.Description {
 		return false
 	}
 

@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"slices"
+	"time"
 
 	"github.com/fairwindsops/nova/pkg/kube"
 	"github.com/fairwindsops/nova/pkg/output"
@@ -25,6 +26,7 @@ import (
 	release "helm.sh/helm/v4/pkg/release/v1"
 	helmstorage "helm.sh/helm/v4/pkg/storage"
 	helmdriver "helm.sh/helm/v4/pkg/storage/driver"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/klog/v2"
 )
 
@@ -65,23 +67,31 @@ func (h *Helm) GetReleaseOutput(namespace string, releaseIgnoreList []string, ch
 
 // GetHelmReleases returns a list of helm releases from the cluster
 func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, chartIgnoreList []string) ([]*release.Release, error) {
-	hs := helmdriver.NewSecrets(h.Kube.Client.CoreV1().Secrets(namespace))
-	helmClient := helmstorage.Init(hs)
-	deployed, err := helmClient.ListDeployed()
-	if err != nil {
-		return nil, err
-	}
-	releases := make([]*release.Release, 0, len(deployed))
-	for _, rel := range deployed {
-		r, ok := rel.(*release.Release)
-		if !ok || r == nil {
-			return nil, fmt.Errorf("unexpected helm release type %T", rel)
+	var releases []*release.Release
+	if h.Kube != nil && h.Kube.Client != nil {
+		hs := helmdriver.NewSecrets(h.Kube.Client.CoreV1().Secrets(namespace))
+		helmClient := helmstorage.Init(hs)
+		deployed, err := helmClient.ListDeployed()
+		if err != nil {
+			if !apierrors.IsForbidden(err) {
+				return nil, err
+			}
+			klog.V(2).Infof("skipping Helm secret discovery (forbidden): %v", err)
+		} else {
+			releases = make([]*release.Release, 0, len(deployed))
+			for _, rel := range deployed {
+				r, ok := rel.(*release.Release)
+				if !ok || r == nil {
+					return nil, fmt.Errorf("unexpected helm release type %T", rel)
+				}
+				releases = append(releases, r)
+			}
 		}
-		releases = append(releases, r)
 	}
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
 	argoReleases := h.getArgoCDReleases(ctx, namespace)
-	annotatedReleases := h.getAnnotatedReleases(ctx, namespace)
+	annotatedReleases := filterOwnedAnnotatedReleases(h.getAnnotatedReleases(ctx, namespace), releases)
 	merged := mergeReleases(releases, argoReleases, annotatedReleases)
 	return filterIgnoredReleases(merged, releaseIgnoreList, chartIgnoreList), nil
 }

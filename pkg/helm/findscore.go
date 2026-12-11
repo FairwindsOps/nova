@@ -107,11 +107,11 @@ var preferredRepositories = []string{"bitnami", "fairwinds-stable", "fairwinds-i
 
 func scoreChartSimilarity(release *release.Release, pkg ArtifactHubHelmPackage) float32 {
 	var ret float32
-	if release.Chart.Metadata.Home == pkg.HomeURL {
+	if release.Chart.Metadata.Home != "" && release.Chart.Metadata.Home == pkg.HomeURL {
 		klog.V(10).Infof("+1 score for %s Home URL (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
 		ret++
 	}
-	if release.Chart.Metadata.Description == pkg.Description {
+	if release.Chart.Metadata.Description != "" && release.Chart.Metadata.Description == pkg.Description {
 		klog.V(10).Infof("+1 score for %s Description (ahub package repo %s)", release.Chart.Metadata.Name, pkg.Repository.Name)
 		ret++
 	}

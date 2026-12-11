@@ -24,12 +24,14 @@ import (
 	chart "helm.sh/helm/v4/pkg/chart/v2"
 	release "helm.sh/helm/v4/pkg/release/v1"
 	appsv1 "k8s.io/api/apps/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	dfake "k8s.io/client-go/dynamic/fake"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
 )
 
 func TestParseHelmChartLabel(t *testing.T) {
@@ -42,6 +44,9 @@ func TestParseHelmChartLabel(t *testing.T) {
 		{"cert-manager-v1.12.0", "cert-manager", "v1.12.0", true},
 		{"ingress-nginx-4.7.1", "ingress-nginx", "4.7.1", true},
 		{"my-chart-1.0.0-alpha.1", "my-chart", "1.0.0-alpha.1", true},
+		{"my-chart-1.2.3_build.1", "my-chart", "1.2.3_build.1", true},
+		{"app-1.2.3-operator-4.5.6", "app-1.2.3-operator", "4.5.6", true},
+		{"my-chart-2.0-1.2", "my-chart-2.0", "1.2", true},
 		{"chart-2.0-1.0.0", "chart-2.0", "1.0.0", true},
 		{"simple-1.2", "simple", "1.2", true},
 		{"no-version-here", "", "", false},
@@ -74,14 +79,20 @@ func TestGetArgoCDReleases(t *testing.T) {
 				},
 				"spec": map[string]any{
 					"destination": map[string]any{
+						"server":    "https://kubernetes.default.svc",
 						"namespace": "cert-manager",
 					},
 					"source": map[string]any{
 						"chart":          "cert-manager",
-						"targetRevision": "v1.12.0",
+						"targetRevision": "1.12.*",
 						"helm": map[string]any{
 							"releaseName": "cert-manager",
 						},
+					},
+				},
+				"status": map[string]any{
+					"sync": map[string]any{
+						"revision": "v1.12.3",
 					},
 				},
 			},
@@ -96,17 +107,86 @@ func TestGetArgoCDReleases(t *testing.T) {
 				},
 				"spec": map[string]any{
 					"destination": map[string]any{
+						"name":      "in-cluster",
 						"namespace": "monitoring",
+					},
+					// Stale spec.source should be ignored when spec.sources is present.
+					"source": map[string]any{
+						"chart":          "stale-chart",
+						"targetRevision": "0.1.0",
 					},
 					"sources": []any{
 						map[string]any{
 							"chart":          "kube-prometheus-stack",
-							"targetRevision": "45.7.1",
+							"targetRevision": "45.7.*",
 						},
 						map[string]any{
 							"repoURL":        "https://github.com/org/values.git",
 							"targetRevision": "main",
 						},
+					},
+				},
+				"status": map[string]any{
+					"sync": map[string]any{
+						"revisions": []any{"45.7.1", "abc123"},
+					},
+				},
+			},
+		},
+		// Remote spoke cluster app should be skipped.
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata": map[string]any{
+					"name":      "spoke-cert-manager",
+					"namespace": "argocd",
+				},
+				"spec": map[string]any{
+					"destination": map[string]any{
+						"server":    "https://spoke-cluster.example.com",
+						"namespace": "cert-manager",
+					},
+					"source": map[string]any{
+						"chart":          "cert-manager",
+						"targetRevision": "v1.11.0",
+					},
+				},
+			},
+		},
+		// Unresolved wildcard with no synced revision should be skipped.
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata": map[string]any{
+					"name":      "unsynced-wildcard",
+					"namespace": "argocd",
+				},
+				"spec": map[string]any{
+					"destination": map[string]any{
+						"namespace": "default",
+					},
+					"source": map[string]any{
+						"chart":          "redis",
+						"targetRevision": "*",
+					},
+				},
+			},
+		},
+		// Empty destination.namespace should NOT fall back to "argocd".
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata": map[string]any{
+					"name":      "cluster-scoped-app",
+					"namespace": "argocd",
+				},
+				"spec": map[string]any{
+					"source": map[string]any{
+						"chart":          "kyverno",
+						"targetRevision": "3.1.0",
 					},
 				},
 			},
@@ -116,14 +196,57 @@ func TestGetArgoCDReleases(t *testing.T) {
 	h := &Helm{Kube: &kube.Connection{DynamicClient: dynClient}}
 
 	all := h.getArgoCDReleases(context.Background(), "")
-	require.Len(t, all, 2)
+	require.Len(t, all, 3)
 
 	filtered := h.getArgoCDReleases(context.Background(), "cert-manager")
 	require.Len(t, filtered, 1)
 	assert.Equal(t, "cert-manager", filtered[0].Name)
 	assert.Equal(t, "cert-manager", filtered[0].Namespace)
 	assert.Equal(t, "cert-manager", filtered[0].Chart.Metadata.Name)
-	assert.Equal(t, "v1.12.0", filtered[0].Chart.Metadata.Version)
+	assert.Equal(t, "v1.12.3", filtered[0].Chart.Metadata.Version)
+
+	argocdNS := h.getArgoCDReleases(context.Background(), "argocd")
+	assert.Empty(t, argocdNS)
+}
+
+func TestGetArgoCDReleasesNamespaceFallbackOnForbidden(t *testing.T) {
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{
+			argoAppGVR: "ApplicationList",
+		},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata": map[string]any{
+					"name":      "team-app",
+					"namespace": "team-a",
+				},
+				"spec": map[string]any{
+					"destination": map[string]any{
+						"namespace": "team-a",
+					},
+					"source": map[string]any{
+						"chart":          "polaris",
+						"targetRevision": "5.8.0",
+					},
+				},
+			},
+		},
+	)
+	dynClient.PrependReactor("list", "applications", func(action ktesting.Action) (bool, runtime.Object, error) {
+		if action.GetNamespace() == metav1.NamespaceAll {
+			return true, nil, apierrors.NewForbidden(argoAppGVR.GroupResource(), "", nil)
+		}
+		return false, nil, nil
+	})
+
+	h := &Helm{Kube: &kube.Connection{DynamicClient: dynClient}}
+	got := h.getArgoCDReleases(context.Background(), "team-a")
+	require.Len(t, got, 1)
+	assert.Equal(t, "polaris", got[0].Chart.Metadata.Name)
 }
 
 func TestGetAnnotatedReleases(t *testing.T) {
@@ -147,9 +270,38 @@ func TestGetAnnotatedReleases(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{
 				Name:      "datadog-agent",
 				Namespace: "datadog",
+				Labels: map[string]string{
+					"app.kubernetes.io/instance": "datadog-component",
+				},
 				Annotations: map[string]string{
 					"helm.sh/chart":               "datadog-3.30.0",
 					"argocd.argoproj.io/instance": "datadog-argo",
+				},
+			},
+		},
+		&appsv1.StatefulSet{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "redis-master",
+				Namespace: "cache",
+				Labels: map[string]string{
+					"helm.sh/chart": "redis-17.11.3",
+				},
+				Annotations: map[string]string{
+					"argocd.argoproj.io/tracking-id": "redis-argo:apps/StatefulSet:cache/redis-master",
+				},
+			},
+		},
+		// Cross-namespace release annotation should not leak when filtering by "cache".
+		&appsv1.Deployment{
+			ObjectMeta: metav1.ObjectMeta{
+				Name:      "cross-ns-dep",
+				Namespace: "cache",
+				Labels: map[string]string{
+					"helm.sh/chart": "other-1.0.0",
+				},
+				Annotations: map[string]string{
+					"meta.helm.sh/release-name":      "other",
+					"meta.helm.sh/release-namespace": "other-ns",
 				},
 			},
 		},
@@ -157,17 +309,65 @@ func TestGetAnnotatedReleases(t *testing.T) {
 
 	h := &Helm{Kube: &kube.Connection{Client: cs}}
 	got := h.getAnnotatedReleases(context.Background(), "")
-	require.Len(t, got, 2)
+	require.Len(t, got, 4)
 
-	assert.Equal(t, "ingress-nginx", got[0].Name)
-	assert.Equal(t, "ingress-nginx", got[0].Chart.Metadata.Name)
-	assert.Equal(t, "4.7.1", got[0].Chart.Metadata.Version)
-	assert.Equal(t, "1.8.1", got[0].Chart.Metadata.AppVersion)
+	byName := make(map[string]*release.Release, len(got))
+	for _, r := range got {
+		byName[r.Name] = r
+	}
 
-	assert.Equal(t, "datadog-argo", got[1].Name)
-	assert.Equal(t, "datadog", got[1].Namespace)
-	assert.Equal(t, "datadog", got[1].Chart.Metadata.Name)
-	assert.Equal(t, "3.30.0", got[1].Chart.Metadata.Version)
+	require.Contains(t, byName, "ingress-nginx")
+	assert.Equal(t, "ingress-nginx", byName["ingress-nginx"].Chart.Metadata.Name)
+	assert.Equal(t, "4.7.1", byName["ingress-nginx"].Chart.Metadata.Version)
+	assert.Equal(t, "1.8.1", byName["ingress-nginx"].Chart.Metadata.AppVersion)
+
+	// argocd.argoproj.io/instance should win over app.kubernetes.io/instance.
+	require.Contains(t, byName, "datadog-argo")
+	assert.Equal(t, "datadog", byName["datadog-argo"].Namespace)
+	assert.Equal(t, "datadog", byName["datadog-argo"].Chart.Metadata.Name)
+	assert.Equal(t, "3.30.0", byName["datadog-argo"].Chart.Metadata.Version)
+
+	// argocd.argoproj.io/tracking-id should extract app name.
+	require.Contains(t, byName, "redis-argo")
+	assert.Equal(t, "cache", byName["redis-argo"].Namespace)
+	assert.Equal(t, "redis", byName["redis-argo"].Chart.Metadata.Name)
+	assert.Equal(t, "17.11.3", byName["redis-argo"].Chart.Metadata.Version)
+
+	cacheOnly := h.getAnnotatedReleases(context.Background(), "cache")
+	require.Len(t, cacheOnly, 1)
+	assert.Equal(t, "redis-argo", cacheOnly[0].Name)
+}
+
+func TestFilterOwnedAnnotatedReleasesDropsSubcharts(t *testing.T) {
+	helmSecrets := []*release.Release{
+		{
+			Name:      "kube-prometheus-stack",
+			Namespace: "monitoring",
+			Chart: &chart.Chart{
+				Metadata: &chart.Metadata{Name: "kube-prometheus-stack", Version: "56.0.0"},
+			},
+		},
+	}
+	annotated := []*release.Release{
+		{
+			Name:      "kube-prometheus-stack",
+			Namespace: "monitoring",
+			Chart: &chart.Chart{
+				Metadata: &chart.Metadata{Name: "grafana", Version: "7.3.0"},
+			},
+		},
+		{
+			Name:      "standalone",
+			Namespace: "monitoring",
+			Chart: &chart.Chart{
+				Metadata: &chart.Metadata{Name: "polaris", Version: "5.8.0"},
+			},
+		},
+	}
+
+	got := filterOwnedAnnotatedReleases(annotated, helmSecrets)
+	require.Len(t, got, 1)
+	assert.Equal(t, "standalone", got[0].Name)
 }
 
 func TestMergeReleasesPriority(t *testing.T) {
@@ -234,4 +434,84 @@ func TestMergeReleasesPriority(t *testing.T) {
 	assert.Equal(t, "from-helm-secret", merged[0].Chart.Metadata.Description)
 	assert.Equal(t, "5.8.0", merged[1].Chart.Metadata.Version)
 	assert.Equal(t, "6.5.0", merged[2].Chart.Metadata.Version)
+}
+
+func TestGetHelmReleasesForbiddenSecretsFallsBackToArgo(t *testing.T) {
+	cs := fake.NewSimpleClientset()
+	cs.PrependReactor("list", "secrets", func(action ktesting.Action) (bool, runtime.Object, error) {
+		return true, nil, apierrors.NewForbidden(schema.GroupResource{Resource: "secrets"}, "", nil)
+	})
+
+	scheme := runtime.NewScheme()
+	dynClient := dfake.NewSimpleDynamicClientWithCustomListKinds(
+		scheme,
+		map[schema.GroupVersionResource]string{argoAppGVR: "ApplicationList"},
+		&unstructured.Unstructured{
+			Object: map[string]any{
+				"apiVersion": "argoproj.io/v1alpha1",
+				"kind":       "Application",
+				"metadata":   map[string]any{"name": "cert-manager", "namespace": "argocd"},
+				"spec": map[string]any{
+					"destination": map[string]any{"namespace": "cert-manager"},
+					"source":      map[string]any{"chart": "cert-manager", "targetRevision": "v1.12.0"},
+				},
+			},
+		},
+	)
+
+	h := &Helm{Kube: &kube.Connection{Client: cs, DynamicClient: dynClient}}
+	got, err := h.GetHelmReleases("", nil, nil)
+	require.NoError(t, err)
+	require.Len(t, got, 1)
+	assert.Equal(t, "cert-manager", got[0].Chart.Metadata.Name)
+}
+
+func TestArgoCDReleaseMatchesCustomRepoAndArtifactHub(t *testing.T) {
+	argoRel := &release.Release{
+		Name:      "cert-manager",
+		Namespace: "cert-manager",
+		Chart: &chart.Chart{
+			Metadata: &chart.Metadata{
+				Name:    "cert-manager",
+				Version: "1.12.0",
+			},
+		},
+	}
+
+	repo := &Repo{
+		URL: "https://charts.jetstack.io",
+		Charts: &ChartReleases{
+			Entries: map[string][]ChartRelease{
+				"cert-manager": {
+					{Name: "cert-manager", Version: "1.12.0", Home: "https://cert-manager.io", Description: "A Helm chart for cert-manager"},
+					{Name: "cert-manager", Version: "1.14.0", Home: "https://cert-manager.io", Description: "A Helm chart for cert-manager"},
+				},
+			},
+		},
+	}
+
+	h := &Helm{}
+	customOut := h.GetHelmReleasesVersion([]*Repo{repo}, []*release.Release{argoRel})
+	require.Len(t, customOut, 1)
+	assert.Equal(t, "1.14.0", customOut[0].Latest.Version)
+	assert.True(t, customOut[0].IsOld)
+
+	// ArtifactHub: empty Home/Description on argoRel must not award points to an empty-metadata package.
+	emptyMetaPkg := ArtifactHubHelmPackage{
+		Name:       "cert-manager",
+		Version:    "1.12.0",
+		Repository: ArtifactHubRepository{Name: "random-empty"},
+	}
+	realPkg := ArtifactHubHelmPackage{
+		Name:              "cert-manager",
+		Version:           "1.14.0",
+		HomeURL:           "https://cert-manager.io",
+		Description:       "A Helm chart for cert-manager",
+		AvailableVersions: []AvailableVersion{{Version: "1.12.0"}, {Version: "1.14.0"}},
+		Repository:        ArtifactHubRepository{Name: "cert-manager", VerifiedPublisher: true},
+	}
+	ahOut := FindBestArtifactHubMatch(argoRel, []ArtifactHubHelmPackage{emptyMetaPkg, realPkg})
+	require.NotNil(t, ahOut)
+	assert.Equal(t, "1.14.0", ahOut.Latest.Version)
+	assert.True(t, ahOut.IsOld)
 }
