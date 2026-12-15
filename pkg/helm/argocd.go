@@ -179,6 +179,9 @@ func releasesFromArgoApp(app unstructured.Unstructured, filterNamespace string) 
 			if repoURL, _, _ := unstructured.NestedString(src, "repoURL"); strings.TrimSpace(repoURL) != "" {
 				annotations[argoRepoURLAnnotation] = normalizeRepoURL(repoURL)
 			}
+			if helmVer, _, _ := unstructured.NestedString(src, "helm", "version"); strings.TrimSpace(helmVer) != "" {
+				annotations[output.ArgoCDHelmVersionAnnotation] = strings.TrimSpace(helmVer)
+			}
 			releases = append(releases, &release.Release{
 				Name:      releaseName,
 				Namespace: destNamespace,

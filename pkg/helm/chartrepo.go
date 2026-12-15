@@ -231,7 +231,7 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 					AppVersion:  newest.AppVersion,
 					KubeVersion: newest.KubeVersion,
 				},
-				HelmVersion: "v3",
+				HelmVersion: output.HelmVersion(chart, "v3"),
 				Deprecated:  chart.Chart.Metadata.Deprecated,
 				ArgoCD:      output.IsArgoCDManaged(chart),
 			}

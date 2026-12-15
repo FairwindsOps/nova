@@ -95,11 +95,42 @@ func TestArgoCDOutputFormats(t *testing.T) {
 		}},
 	}
 
-	out := NewOutputWithHelmReleases([]*release.Release{helmRel, argoRel})
+	argoV2Rel := &release.Release{
+		Name:      "argo-v2",
+		Namespace: "apps",
+		Chart: &chart.Chart{Metadata: &chart.Metadata{
+			Name:    "legacy",
+			Version: "1.0.0",
+			Annotations: map[string]string{
+				ArgoCDManagedAnnotation:     "true",
+				ArgoCDHelmVersionAnnotation: "v2",
+			},
+		}},
+	}
+	argoV3Rel := &release.Release{
+		Name:      "argo-v3",
+		Namespace: "apps",
+		Chart: &chart.Chart{Metadata: &chart.Metadata{
+			Name:    "modern",
+			Version: "2.0.0",
+			Annotations: map[string]string{
+				ArgoCDManagedAnnotation:     "true",
+				ArgoCDHelmVersionAnnotation: "v3",
+			},
+		}},
+	}
+
+	out := NewOutputWithHelmReleases([]*release.Release{helmRel, argoRel, argoV2Rel, argoV3Rel})
 	out.IncludeAll = true
-	require.Len(t, out.HelmReleases, 2)
+	require.Len(t, out.HelmReleases, 4)
 	assert.False(t, out.HelmReleases[0].ArgoCD)
+	assert.Equal(t, "3", out.HelmReleases[0].HelmVersion)
 	assert.True(t, out.HelmReleases[1].ArgoCD)
+	assert.Equal(t, "unknown", out.HelmReleases[1].HelmVersion)
+	assert.True(t, out.HelmReleases[2].ArgoCD)
+	assert.Equal(t, "2", out.HelmReleases[2].HelmVersion)
+	assert.True(t, out.HelmReleases[3].ArgoCD)
+	assert.Equal(t, "3", out.HelmReleases[3].HelmVersion)
 
 	// JSON file
 	jsonPath := t.TempDir() + "/out.json"
@@ -119,10 +150,13 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	defer func() { _ = f.Close() }()
 	rows, err := csv.NewReader(f).ReadAll()
 	require.NoError(t, err)
-	require.Len(t, rows, 3)
+	require.Len(t, rows, 5)
 	assert.Equal(t, "ArgoCD", rows[0][len(rows[0])-1])
 	assert.Equal(t, "false", rows[1][len(rows[1])-1])
 	assert.Equal(t, "true", rows[2][len(rows[2])-1])
+	assert.Equal(t, "unknown", rows[2][3])
+	assert.Equal(t, "2", rows[3][3])
+	assert.Equal(t, "3", rows[4][3])
 
 	// Table stdout
 	origStdout := os.Stdout

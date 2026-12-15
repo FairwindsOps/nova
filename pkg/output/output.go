@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/fairwindsops/nova/pkg/containers"
@@ -38,11 +39,26 @@ const (
 	TableFormat = "table"
 	// ArgoCDManagedAnnotation marks synthetic releases discovered from ArgoCD.
 	ArgoCDManagedAnnotation = "nova.fairwinds.com/argocd-managed"
+	// ArgoCDHelmVersionAnnotation records spec.source.helm.version when set on an ArgoCD Application.
+	ArgoCDHelmVersionAnnotation = "nova.fairwinds.com/argocd-helm-version"
 )
 
 // IsArgoCDManaged reports whether a Helm release was discovered from ArgoCD.
 func IsArgoCDManaged(r *release.Release) bool {
 	return r != nil && r.Chart != nil && r.Chart.Metadata != nil && r.Chart.Metadata.Annotations[ArgoCDManagedAnnotation] == "true"
+}
+
+// HelmVersion returns the Helm major version for a release.
+// For ArgoCD-managed releases, it uses spec.source.helm.version when recorded (mapping v2/v3 to 2/3) and "unknown" otherwise.
+func HelmVersion(r *release.Release, fallback string) string {
+	if !IsArgoCDManaged(r) {
+		return fallback
+	}
+	v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(r.Chart.Metadata.Annotations[ArgoCDHelmVersionAnnotation])), "v")
+	if v == "" {
+		return "unknown"
+	}
+	return v
 }
 
 // Output is the object that Nova outputs
@@ -124,7 +140,7 @@ func NewOutputWithHelmReleases(helmReleases []*release.Release) Output {
 			AppVersion:  helmRelease.Chart.Metadata.AppVersion,
 			KubeVersion: helmRelease.Chart.Metadata.KubeVersion,
 		}
-		release.HelmVersion = "3"
+		release.HelmVersion = HelmVersion(helmRelease, "3")
 		release.ArgoCD = IsArgoCDManaged(helmRelease)
 		output.HelmReleases = append(output.HelmReleases, release)
 	}
