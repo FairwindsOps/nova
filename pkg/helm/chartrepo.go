@@ -232,8 +232,9 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 					KubeVersion: newest.KubeVersion,
 				},
 				HelmVersion: output.HelmVersion(chart, "v3"),
+				Source:      output.Source(chart),
+				Version:     output.SourceVersion(chart, "v3"),
 				Deprecated:  chart.Chart.Metadata.Deprecated,
-				ArgoCD:      output.IsArgoCDManaged(chart),
 			}
 			h.overrideDesiredVersion(&rls)
 			rls.IsOld = version.Compare(rls.Latest.Version, chart.Chart.Metadata.Version, ">")

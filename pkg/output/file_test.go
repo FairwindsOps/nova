@@ -104,6 +104,7 @@ func TestArgoCDOutputFormats(t *testing.T) {
 			Annotations: map[string]string{
 				ArgoCDManagedAnnotation:     "true",
 				ArgoCDHelmVersionAnnotation: "v2",
+				ArgoCDVersionAnnotation:     "v2.11.0",
 			},
 		}},
 	}
@@ -116,6 +117,7 @@ func TestArgoCDOutputFormats(t *testing.T) {
 			Annotations: map[string]string{
 				ArgoCDManagedAnnotation:     "true",
 				ArgoCDHelmVersionAnnotation: "v3",
+				ArgoCDVersionAnnotation:     "v2.11.0",
 			},
 		}},
 	}
@@ -123,13 +125,17 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	out := NewOutputWithHelmReleases([]*release.Release{helmRel, argoRel, argoV2Rel, argoV3Rel})
 	out.IncludeAll = true
 	require.Len(t, out.HelmReleases, 4)
-	assert.False(t, out.HelmReleases[0].ArgoCD)
+	assert.Equal(t, SourceHelm, out.HelmReleases[0].Source)
+	assert.Equal(t, "3", out.HelmReleases[0].Version)
 	assert.Equal(t, "3", out.HelmReleases[0].HelmVersion)
-	assert.True(t, out.HelmReleases[1].ArgoCD)
+	assert.Equal(t, SourceArgoCD, out.HelmReleases[1].Source)
+	assert.Equal(t, "unknown", out.HelmReleases[1].Version)
 	assert.Equal(t, "unknown", out.HelmReleases[1].HelmVersion)
-	assert.True(t, out.HelmReleases[2].ArgoCD)
+	assert.Equal(t, SourceArgoCD, out.HelmReleases[2].Source)
+	assert.Equal(t, "v2.11.0", out.HelmReleases[2].Version)
 	assert.Equal(t, "2", out.HelmReleases[2].HelmVersion)
-	assert.True(t, out.HelmReleases[3].ArgoCD)
+	assert.Equal(t, SourceArgoCD, out.HelmReleases[3].Source)
+	assert.Equal(t, "v2.11.0", out.HelmReleases[3].Version)
 	assert.Equal(t, "3", out.HelmReleases[3].HelmVersion)
 
 	// JSON file
@@ -139,8 +145,12 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	require.NoError(t, err)
 	var decoded Output
 	require.NoError(t, json.Unmarshal(rawJSON, &decoded))
-	assert.False(t, decoded.HelmReleases[0].ArgoCD)
-	assert.True(t, decoded.HelmReleases[1].ArgoCD)
+	assert.Equal(t, SourceHelm, decoded.HelmReleases[0].Source)
+	assert.Equal(t, "3", decoded.HelmReleases[0].Version)
+	assert.Equal(t, SourceArgoCD, decoded.HelmReleases[1].Source)
+	assert.Equal(t, "unknown", decoded.HelmReleases[1].Version)
+	assert.Equal(t, SourceArgoCD, decoded.HelmReleases[2].Source)
+	assert.Equal(t, "v2.11.0", decoded.HelmReleases[2].Version)
 
 	// CSV file
 	csvPath := t.TempDir() + "/out.csv"
@@ -151,12 +161,11 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	rows, err := csv.NewReader(f).ReadAll()
 	require.NoError(t, err)
 	require.Len(t, rows, 5)
-	assert.Equal(t, "ArgoCD", rows[0][len(rows[0])-1])
-	assert.Equal(t, "false", rows[1][len(rows[1])-1])
-	assert.Equal(t, "true", rows[2][len(rows[2])-1])
-	assert.Equal(t, "unknown", rows[2][3])
-	assert.Equal(t, "2", rows[3][3])
-	assert.Equal(t, "3", rows[4][3])
+	assert.Equal(t, []string{"HelmVersion", "Source", "Version"}, rows[0][3:6])
+	assert.Equal(t, []string{"3", "helm", "3"}, rows[1][3:6])
+	assert.Equal(t, []string{"unknown", "argoCD", "unknown"}, rows[2][3:6])
+	assert.Equal(t, []string{"2", "argoCD", "v2.11.0"}, rows[3][3:6])
+	assert.Equal(t, []string{"3", "argoCD", "v2.11.0"}, rows[4][3:6])
 
 	// Table stdout
 	origStdout := os.Stdout
@@ -169,7 +178,8 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	var buf bytes.Buffer
 	_, _ = io.Copy(&buf, r)
 	tableOut := buf.String()
-	assert.Contains(t, tableOut, "ArgoCD")
-	assert.Contains(t, tableOut, "argo-rel")
-	assert.Contains(t, tableOut, "true")
+	assert.Contains(t, tableOut, "Source")
+	assert.Contains(t, tableOut, "Version")
+	assert.Contains(t, tableOut, "argoCD")
+	assert.Contains(t, tableOut, "v2.11.0")
 }

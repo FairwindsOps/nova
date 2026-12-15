@@ -438,6 +438,49 @@ func firstNonEmpty(vals ...string) string {
 	return ""
 }
 
+// getArgoCDVersion detects the ArgoCD version running in the cluster by
+// inspecting Deployments labeled app.kubernetes.io/part-of=argocd.
+func (h *Helm) getArgoCDVersion(ctx context.Context) string {
+	if h.Kube == nil || h.Kube.Client == nil {
+		return ""
+	}
+	list, err := h.Kube.Client.AppsV1().Deployments(metav1.NamespaceAll).List(ctx, metav1.ListOptions{
+		LabelSelector: "app.kubernetes.io/part-of=argocd",
+	})
+	if err != nil {
+		klog.V(3).Infof("skipping ArgoCD version detection: %v", err)
+		return ""
+	}
+	var fallback string
+	for i := range list.Items {
+		d := &list.Items[i]
+		v := strings.TrimSpace(d.Labels["app.kubernetes.io/version"])
+		if v == "" {
+			for _, c := range d.Spec.Template.Spec.Containers {
+				if strings.Contains(strings.ToLower(c.Image), "argocd") {
+					if idx := strings.LastIndex(c.Image, ":"); idx != -1 {
+						tag := strings.TrimSpace(c.Image[idx+1:])
+						if tag != "" && tag != "latest" && !strings.Contains(tag, "/") && !strings.Contains(tag, "@") {
+							v = tag
+							break
+						}
+					}
+				}
+			}
+		}
+		if v == "" {
+			continue
+		}
+		if d.Labels["app.kubernetes.io/name"] == "argocd-server" || strings.Contains(d.Name, "argocd-server") {
+			return v
+		}
+		if fallback == "" {
+			fallback = v
+		}
+	}
+	return fallback
+}
+
 // mergeReleases combines release slices in priority order, keeping the first
 // occurrence for each (releaseName, chartName, namespace) key.
 func mergeReleases(groups ...[]*release.Release) []*release.Release {

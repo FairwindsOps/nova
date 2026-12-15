@@ -121,6 +121,18 @@ func (h *Helm) GetHelmReleases(namespace string, releaseIgnoreList []string, cha
 	}
 	owners = append(owners, argoOwners...)
 	annotatedReleases := filterOwnedAnnotatedReleases(annotatedRaw, owners)
+	if len(argoReleases) > 0 || len(annotatedReleases) > 0 {
+		if argoVersion := h.getArgoCDVersion(ctx); argoVersion != "" {
+			for _, r := range append(append([]*release.Release{}, argoReleases...), annotatedReleases...) {
+				if r != nil && r.Chart != nil && r.Chart.Metadata != nil {
+					if r.Chart.Metadata.Annotations == nil {
+						r.Chart.Metadata.Annotations = map[string]string{}
+					}
+					r.Chart.Metadata.Annotations[output.ArgoCDVersionAnnotation] = argoVersion
+				}
+			}
+		}
+	}
 	merged := mergeReleases(releases, argoReleases, annotatedReleases)
 	return filterIgnoredReleases(merged, releaseIgnoreList, chartIgnoreList), nil
 }
