@@ -116,7 +116,6 @@ func prepareOutput(release *release.Release, pkg ArtifactHubHelmPackage) *output
 		Deprecated:  pkg.Deprecated,
 		HelmVersion: output.HelmVersion(release, "3"),
 		Source:      output.Source(release),
-		Version:     output.SourceVersion(release, "3"),
 	}
 }
 

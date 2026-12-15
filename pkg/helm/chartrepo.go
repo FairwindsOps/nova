@@ -233,7 +233,6 @@ func (h *Helm) GetHelmReleasesVersion(helmRepos []*Repo, helmReleases []*release
 				},
 				HelmVersion: output.HelmVersion(chart, "v3"),
 				Source:      output.Source(chart),
-				Version:     output.SourceVersion(chart, "v3"),
 				Deprecated:  chart.Chart.Metadata.Deprecated,
 			}
 			h.overrideDesiredVersion(&rls)

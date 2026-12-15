@@ -163,7 +163,6 @@ func Test_prepareOutput(t *testing.T) {
 				Deprecated:  false,
 				HelmVersion: "3",
 				Source:      "helm",
-				Version:     "3",
 			},
 		},
 	}
