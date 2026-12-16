@@ -15,10 +15,17 @@
 package output
 
 import (
+	"bytes"
+	"encoding/csv"
+	"encoding/json"
+	"io"
 	"os"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	chart "helm.sh/helm/v4/pkg/chart/v2"
+	release "helm.sh/helm/v4/pkg/release/v1"
 )
 
 func TestFileOutput_Send(t *testing.T) {
@@ -70,4 +77,82 @@ func TestFileOutput_Send(t *testing.T) {
 		_ = os.Remove(pathcsv)
 	}
 
+}
+
+func TestArgoCDOutputFormats(t *testing.T) {
+	helmRel := &release.Release{
+		Name:      "helm-rel",
+		Namespace: "default",
+		Chart:     &chart.Chart{Metadata: &chart.Metadata{Name: "nginx", Version: "1.0.0"}},
+	}
+	argoRel := &release.Release{
+		Name:      "argo-rel",
+		Namespace: "apps",
+		Chart: &chart.Chart{Metadata: &chart.Metadata{
+			Name:        "cert-manager",
+			Version:     "1.12.0",
+			Annotations: map[string]string{ArgoCDManagedAnnotation: "true"},
+		}},
+	}
+	argoV2Rel := &release.Release{
+		Name:      "argo-v2",
+		Namespace: "apps",
+		Chart: &chart.Chart{Metadata: &chart.Metadata{
+			Name:    "legacy",
+			Version: "1.0.0",
+			Annotations: map[string]string{
+				ArgoCDManagedAnnotation:     "true",
+				ArgoCDHelmVersionAnnotation: "v2",
+			},
+		}},
+	}
+
+	out := NewOutputWithHelmReleases([]*release.Release{helmRel, argoRel, argoV2Rel})
+	out.IncludeAll = true
+	require.Len(t, out.HelmReleases, 3)
+	assert.Equal(t, SourceHelm, out.HelmReleases[0].Source)
+	assert.Equal(t, "3", out.HelmReleases[0].HelmVersion)
+	assert.Equal(t, SourceArgoCD, out.HelmReleases[1].Source)
+	assert.Equal(t, "", out.HelmReleases[1].HelmVersion)
+	assert.Equal(t, SourceArgoCD, out.HelmReleases[2].Source)
+	assert.Equal(t, "2", out.HelmReleases[2].HelmVersion)
+
+	// JSON file
+	jsonPath := t.TempDir() + "/out.json"
+	require.NoError(t, out.ToFile(jsonPath))
+	rawJSON, err := os.ReadFile(jsonPath)
+	require.NoError(t, err)
+	var decoded Output
+	require.NoError(t, json.Unmarshal(rawJSON, &decoded))
+	assert.Equal(t, SourceArgoCD, decoded.HelmReleases[1].Source)
+	assert.Equal(t, "", decoded.HelmReleases[1].HelmVersion)
+
+	// CSV file
+	csvPath := t.TempDir() + "/out.csv"
+	require.NoError(t, out.ToFile(csvPath))
+	f, err := os.Open(csvPath)
+	require.NoError(t, err)
+	defer func() { _ = f.Close() }()
+	rows, err := csv.NewReader(f).ReadAll()
+	require.NoError(t, err)
+	require.Len(t, rows, 4)
+	assert.Equal(t, []string{"HelmVersion", "Source"}, rows[0][3:5])
+	assert.Equal(t, []string{"3", "helm"}, rows[1][3:5])
+	assert.Equal(t, []string{"", "argoCD"}, rows[2][3:5])
+	assert.Equal(t, []string{"2", "argoCD"}, rows[3][3:5])
+
+	// Table stdout
+	origStdout := os.Stdout
+	r, w, err := os.Pipe()
+	require.NoError(t, err)
+	os.Stdout = w
+	out.Print(TableFormat, true, false)
+	_ = w.Close()
+	os.Stdout = origStdout
+	var buf bytes.Buffer
+	_, _ = io.Copy(&buf, r)
+	tableOut := buf.String()
+	assert.Contains(t, tableOut, "Source")
+	assert.Contains(t, tableOut, "argoCD")
+	assert.NotContains(t, tableOut, "Version\t")
 }

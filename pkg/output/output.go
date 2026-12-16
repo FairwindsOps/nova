@@ -23,6 +23,7 @@ import (
 	"os"
 	"path"
 	"strconv"
+	"strings"
 	"text/tabwriter"
 
 	"github.com/fairwindsops/nova/pkg/containers"
@@ -36,7 +37,37 @@ const (
 	JSONFormat = "json"
 	// TableFormat table/csv output format
 	TableFormat = "table"
+	// SourceHelm indicates a release discovered from Helm secrets.
+	SourceHelm = "helm"
+	// SourceArgoCD indicates a release discovered from ArgoCD.
+	SourceArgoCD = "argoCD"
+	// ArgoCDManagedAnnotation marks synthetic releases discovered from ArgoCD.
+	ArgoCDManagedAnnotation = "nova.fairwinds.com/argocd-managed"
+	// ArgoCDHelmVersionAnnotation records spec.source.helm.version when set on an ArgoCD Application.
+	ArgoCDHelmVersionAnnotation = "nova.fairwinds.com/argocd-helm-version"
 )
+
+// IsArgoCDManaged reports whether a Helm release was discovered from ArgoCD.
+func IsArgoCDManaged(r *release.Release) bool {
+	return r != nil && r.Chart != nil && r.Chart.Metadata != nil && r.Chart.Metadata.Annotations[ArgoCDManagedAnnotation] == "true"
+}
+
+// Source returns the release source ("argoCD" or "helm").
+func Source(r *release.Release) string {
+	if IsArgoCDManaged(r) {
+		return SourceArgoCD
+	}
+	return SourceHelm
+}
+
+// HelmVersion returns the Helm major version for a release.
+// For ArgoCD-managed releases, it uses spec.source.helm.version when recorded (mapping v2/v3 to 2/3) and an empty string otherwise.
+func HelmVersion(r *release.Release, fallback string) string {
+	if !IsArgoCDManaged(r) {
+		return fallback
+	}
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(r.Chart.Metadata.Annotations[ArgoCDHelmVersionAnnotation])), "v")
+}
 
 // Output is the object that Nova outputs
 type Output struct {
@@ -71,6 +102,7 @@ type ReleaseOutput struct {
 	IsOld       bool   `json:"outdated"`
 	Deprecated  bool   `json:"deprecated"`
 	HelmVersion string `json:"helmVersion"`
+	Source      string `json:"source"`
 	Overridden  bool   `json:"overridden"`
 }
 
@@ -116,7 +148,8 @@ func NewOutputWithHelmReleases(helmReleases []*release.Release) Output {
 			AppVersion:  helmRelease.Chart.Metadata.AppVersion,
 			KubeVersion: helmRelease.Chart.Metadata.KubeVersion,
 		}
-		release.HelmVersion = "3"
+		release.HelmVersion = HelmVersion(helmRelease, "3")
+		release.Source = Source(helmRelease)
 		output.HelmReleases = append(output.HelmReleases, release)
 	}
 	return output
@@ -144,11 +177,11 @@ func (output Output) ToFile(filename string) error {
 		}
 		defer func() { _ = file.Close() }()
 		w := csv.NewWriter(file)
-		header := []string{"Release Name", "Chart Name", "Namespace", "HelmVersion", "Installed", "Latest", "Old", "Deprecated"}
+		header := []string{"Release Name", "Chart Name", "Namespace", "HelmVersion", "Source", "Installed", "Latest", "Old", "Deprecated"}
 		var data [][]string
 		data = append(data, header)
 		for _, rl := range output.HelmReleases {
-			row := []string{rl.ReleaseName, rl.ChartName, rl.Namespace, rl.HelmVersion, rl.Installed.Version, rl.Latest.Version, strconv.FormatBool(rl.IsOld), strconv.FormatBool(rl.Deprecated)}
+			row := []string{rl.ReleaseName, rl.ChartName, rl.Namespace, rl.HelmVersion, rl.Source, rl.Installed.Version, rl.Latest.Version, strconv.FormatBool(rl.IsOld), strconv.FormatBool(rl.Deprecated)}
 			data = append(data, row)
 		}
 		if err := w.WriteAll(data); err != nil {
@@ -176,13 +209,13 @@ func (output Output) Print(format string, wide, showOld bool) {
 		if wide {
 			header += "Chart Name\tNamespace\tHelmVersion\t"
 		}
-		header += "Installed\tLatest\tOld\tDeprecated"
+		header += "Installed\tLatest\tOld\tDeprecated\tSource"
 		_, _ = fmt.Fprintln(w, header)
 		separator := "============\t"
 		if wide {
 			separator += "==========\t=========\t===========\t"
 		}
-		separator += "=========\t======\t===\t=========="
+		separator += "=========\t======\t===\t==========\t======"
 		_, _ = fmt.Fprintln(w, separator)
 
 		for _, release := range output.HelmReleases {
@@ -199,6 +232,7 @@ func (output Output) Print(format string, wide, showOld bool) {
 			line += release.Latest.Version + "\t"
 			line += fmt.Sprintf("%t", release.IsOld) + "\t"
 			line += fmt.Sprintf("%t", release.Deprecated) + "\t"
+			line += release.Source + "\t"
 			_, _ = fmt.Fprintln(w, line)
 		}
 		_ = w.Flush()
