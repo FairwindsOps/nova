@@ -61,16 +61,12 @@ func Source(r *release.Release) string {
 }
 
 // HelmVersion returns the Helm major version for a release.
-// For ArgoCD-managed releases, it uses spec.source.helm.version when recorded (mapping v2/v3 to 2/3) and "unknown" otherwise.
+// For ArgoCD-managed releases, it uses spec.source.helm.version when recorded (mapping v2/v3 to 2/3) and an empty string otherwise.
 func HelmVersion(r *release.Release, fallback string) string {
 	if !IsArgoCDManaged(r) {
 		return fallback
 	}
-	v := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(r.Chart.Metadata.Annotations[ArgoCDHelmVersionAnnotation])), "v")
-	if v == "" {
-		return "unknown"
-	}
-	return v
+	return strings.TrimPrefix(strings.ToLower(strings.TrimSpace(r.Chart.Metadata.Annotations[ArgoCDHelmVersionAnnotation])), "v")
 }
 
 // Output is the object that Nova outputs

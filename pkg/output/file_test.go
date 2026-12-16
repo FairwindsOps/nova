@@ -113,7 +113,7 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	assert.Equal(t, SourceHelm, out.HelmReleases[0].Source)
 	assert.Equal(t, "3", out.HelmReleases[0].HelmVersion)
 	assert.Equal(t, SourceArgoCD, out.HelmReleases[1].Source)
-	assert.Equal(t, "unknown", out.HelmReleases[1].HelmVersion)
+	assert.Equal(t, "", out.HelmReleases[1].HelmVersion)
 	assert.Equal(t, SourceArgoCD, out.HelmReleases[2].Source)
 	assert.Equal(t, "2", out.HelmReleases[2].HelmVersion)
 
@@ -125,7 +125,7 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	var decoded Output
 	require.NoError(t, json.Unmarshal(rawJSON, &decoded))
 	assert.Equal(t, SourceArgoCD, decoded.HelmReleases[1].Source)
-	assert.Equal(t, "unknown", decoded.HelmReleases[1].HelmVersion)
+	assert.Equal(t, "", decoded.HelmReleases[1].HelmVersion)
 
 	// CSV file
 	csvPath := t.TempDir() + "/out.csv"
@@ -138,7 +138,7 @@ func TestArgoCDOutputFormats(t *testing.T) {
 	require.Len(t, rows, 4)
 	assert.Equal(t, []string{"HelmVersion", "Source"}, rows[0][3:5])
 	assert.Equal(t, []string{"3", "helm"}, rows[1][3:5])
-	assert.Equal(t, []string{"unknown", "argoCD"}, rows[2][3:5])
+	assert.Equal(t, []string{"", "argoCD"}, rows[2][3:5])
 	assert.Equal(t, []string{"2", "argoCD"}, rows[3][3:5])
 
 	// Table stdout
