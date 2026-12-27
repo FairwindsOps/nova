@@ -17,6 +17,7 @@ package containers
 import (
 	"encoding/json"
 	"reflect"
+	"strings"
 	"testing"
 
 	version "github.com/Masterminds/semver/v3"
@@ -163,6 +164,32 @@ func TestRemoveDuplicateStr(t *testing.T) {
 	}
 }
 
+func TestSplitImageReference(t *testing.T) {
+	digest := "@sha256:" + strings.Repeat("a", 64)
+	tests := []struct {
+		name     string
+		ref      string
+		wantRepo string
+		wantTag  string
+	}{
+		{"tag", "nginx:1.27.0", "nginx", "1.27.0"},
+		{"no tag", "nginx", "nginx", "latest"},
+		{"tag and digest", "ghcr.io/org/app:v1.2.3" + digest, "ghcr.io/org/app", "v1.2.3"},
+		{"digest only", "ghcr.io/org/app" + digest, "ghcr.io/org/app", "latest"},
+		{"registry port and tag", "localhost:5000/app:1.0.0", "localhost:5000/app", "1.0.0"},
+		{"registry port without tag", "localhost:5000/app", "localhost:5000/app", "latest"},
+		{"registry port, tag and digest", "localhost:5000/org/app:1.0.0" + digest, "localhost:5000/org/app", "1.0.0"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			repo, tag := splitImageReference(tt.ref)
+			if repo != tt.wantRepo || tag != tt.wantTag {
+				t.Errorf("splitImageReference(%q) = (%q, %q), want (%q, %q)", tt.ref, repo, tag, tt.wantRepo, tt.wantTag)
+			}
+		})
+	}
+}
+
 func TestNewImage(t *testing.T) {
 	tests := []struct {
 		name         string
@@ -205,6 +232,19 @@ func TestNewImage(t *testing.T) {
 					Kind:      "Deployment",
 					Container: "coredns",
 				}},
+				StrictSemver: true,
+			},
+			wantErr: false,
+		},
+		{
+			name:         "TestNewImageWithDigest_Good",
+			fullImageTag: testContainerImage + "@sha256:" + strings.Repeat("a", 64),
+			want: &Image{
+				Name:   "test-image",
+				Prefix: "v",
+				Current: &Tag{
+					Value: "1.0.0",
+				},
 				StrictSemver: true,
 			},
 			wantErr: false,
