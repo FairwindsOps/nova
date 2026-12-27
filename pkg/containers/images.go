@@ -226,23 +226,22 @@ func removeDuplicateStr(strSlice []string) []string {
 	return list
 }
 
+// splitImageReference splits an image reference into its repository and tag. A digest
+// is dropped, because versions are compared by tag. Without a tag it returns "latest".
+func splitImageReference(ref string) (repo, tag string) {
+	repo, _, _ = strings.Cut(ref, "@")
+	// A colon before the last slash is a registry port, not the start of a tag.
+	if i := strings.LastIndex(repo, ":"); i > strings.LastIndex(repo, "/") {
+		return repo[:i], repo[i+1:]
+	}
+	return repo, "latest"
+}
+
 func newImage(fullImageTag string, workloads []Workload) (*Image, error) {
 	klog.V(8).Infof("Creating image object for %s", fullImageTag)
 
-	var (
-		err     error
-		repo    = ""
-		currTag = "latest"
-		image   = new(Image)
-	)
-
-	splitString := strings.Split(fullImageTag, ":")
-	if len(splitString) > 0 {
-		repo = splitString[0]
-		if len(splitString) > 1 {
-			currTag = splitString[1]
-		}
-	}
+	image := new(Image)
+	repo, currTag := splitImageReference(fullImageTag)
 
 	re, err := regexp.Compile(`^v[0-9]+.*$`)
 	if err != nil {
